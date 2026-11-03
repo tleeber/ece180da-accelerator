@@ -1,0 +1,140 @@
+// =============================================================================
+// tb_conv1.sv -- test for conv_engine configured as conv1 (TESTED HARNESS)
+//
+// Task:       Load each of the six vectors, start conv_engine (IN_W=28, IN_C=1,
+//             OUT_W=24, OUT_C=3, K=5, WGT_BASE=0, BIAS_WORD=4, SHIFT_WORD=2),
+//             capture every write to the destination buffer and compare with
+//             golden_a1.hex (1728 bytes). Also catches missing, extra and
+//             duplicate writes and a done_o that never arrives.
+// Run:        sh accel/run.sh tb_conv1
+// Prints:     ok + cycle count per vector, MISMATCH idx N (oy, ox, oc) got X
+//             expected Y on errors, then CONV1 PASS / CONV1 FAIL
+// Note:       This harness was checked against a behavioral conv1 model (it
+//             passed) and against a deliberately broken one (it reported the
+//             exact bad pixel). A failure here means your RTL is wrong.
+// Status:     DONE (harness); waiting for rtl/conv_engine.sv
+// =============================================================================
+module tb_conv1;
+    import accelerator_cnn_pkg::*;
+
+    logic clk = 0;
+    always #5 clk = ~clk;
+    logic rst_n;
+
+    // ----- external memories (instructors' model, reads return data same cycle)
+    cnn_mem_if xmem_if ();
+    cnn_ext_mem #(.REGISTERED_READ(1'b0)) xmem (.clk_i(clk), .bus(xmem_if));
+
+    // ----- DUT connections
+    logic        start;
+    logic [10:0] src_base;
+    logic        busy, done;
+    logic [10:0] src_addr, dst_addr;
+    logic [9:0]  wgt_addr;
+    logic [4:0]  par_addr;
+    logic [7:0]  dst_wdata;
+    logic        dst_we;
+
+    assign xmem_if.img_addr = src_addr;
+    assign xmem_if.wgt_addr = wgt_addr;
+    assign xmem_if.par_addr = par_addr;
+
+    conv_engine #(.IN_W(28), .IN_C(1), .OUT_W(24), .OUT_C(3), .K(5),
+                  .WGT_BASE(0), .BIAS_WORD(4), .SHIFT_WORD(2)) dut (
+        .clk_i(clk), .rst_ni(rst_n),
+        .start_i(start), .src_base_i(src_base),
+        .busy_o(busy), .done_o(done),
+        .src_addr_o(src_addr), .src_rdata_i(xmem_if.img_rdata),
+        .wgt_addr_o(wgt_addr), .wgt_rdata_i(xmem_if.wgt_rdata),
+        .par_addr_o(par_addr), .par_rdata_i(xmem_if.par_rdata),
+        .dst_addr_o(dst_addr), .dst_wdata_o(dst_wdata), .dst_we_o(dst_we)
+    );
+
+    // ----- capture every write the engine makes
+    logic [7:0] dst_mem [0:2047];
+    logic       written [0:2047];
+    logic       clear_mem;
+    int         write_count;
+    always @(posedge clk) begin
+        if (clear_mem) begin
+            for (int i = 0; i < 2048; i++) begin dst_mem[i] = 8'h00; written[i] = 1'b0; end
+            write_count = 0;
+        end else if (dst_we) begin
+            dst_mem[dst_addr] = dst_wdata;
+            written[dst_addr] = 1'b1;
+            write_count       = write_count + 1;
+        end
+    end
+
+    logic [7:0] golden [0:A1_ELEMS-1];
+    int total_errors = 0;
+
+    task automatic run_vector(input string dir, input logic [10:0] off);
+        int errors, cycles;
+        begin
+            xmem.load(dir);
+            $readmemh({dir, "/golden_a1.hex"}, golden);
+
+            @(negedge clk); clear_mem = 1'b1;
+            @(negedge clk); clear_mem = 1'b0;
+
+            src_base = off;
+            start    = 1'b1;
+            @(negedge clk);
+            start    = 1'b0;
+
+            cycles = 0;
+            while (!done && cycles < 200_000) begin @(posedge clk); cycles++; end
+            repeat (3) @(posedge clk);       // let the last write land
+
+            errors = 0;
+            if (cycles >= 200_000) begin
+                $display("    FAIL %s: done never asserted", dir);
+                errors++;
+            end
+            if (write_count != A1_ELEMS) begin
+                $display("    FAIL %s: expected %0d writes, saw %0d", dir, A1_ELEMS, write_count);
+                errors++;
+            end
+            for (int i = 0; i < A1_ELEMS; i++) begin
+                if (!written[i]) begin
+                    errors++;
+                    if (errors < 10) $display("    MISSING idx %0d (oy=%0d ox=%0d oc=%0d)",
+                                              i, i/72, (i/3)%24, i%3);
+                end else if (dst_mem[i] !== golden[i]) begin
+                    errors++;
+                    if (errors < 10) $display("    MISMATCH idx %0d (oy=%0d ox=%0d oc=%0d): got %0d expected %0d",
+                                              i, i/72, (i/3)%24, i%3, dst_mem[i], golden[i]);
+                end
+            end
+            total_errors += errors;
+            if (errors == 0) $display("  ok   %-26s %0d cycles", dir, cycles);
+            else             $display("  FAIL %-26s %0d problems", dir, errors);
+        end
+    endtask
+
+    initial begin
+        $display("=== conv1 ===");
+        rst_n = 1'b0; start = 1'b0; src_base = '0; clear_mem = 1'b0;
+        repeat (4) @(posedge clk);
+        @(negedge clk); rst_n = 1'b1;
+
+        run_vector("OoOFinalProject-Files/tb/vectors/v0_box",    11'h000);
+        run_vector("OoOFinalProject-Files/tb/vectors/v1_ramp",   11'h000);
+        run_vector("OoOFinalProject-Files/tb/vectors/v2_random", 11'h000);
+        run_vector("OoOFinalProject-Files/tb/vectors/v3_zeros",  11'h000);
+        run_vector("OoOFinalProject-Files/tb/vectors/v4_ones",   11'h000);
+        run_vector("OoOFinalProject-Files/tb/vectors/v5_offset", 11'h400);
+
+        $display("");
+        if (total_errors == 0) $display("CONV1 PASS");
+        else                   $display("CONV1 FAIL (%0d problems)", total_errors);
+        $finish;
+    end
+
+    initial begin
+        #200_000_000;
+        $display("TIMEOUT");
+        $fatal(1);
+    end
+endmodule
