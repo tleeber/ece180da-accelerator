@@ -1,0 +1,12 @@
+# simulator and build output
+obj_dir/
+build/
+*.vcd
+*.fst
+*.wlf
+*.log
+*.o
+# editor and OS files
+.DS_Store
+*.swp
+.vscode/
