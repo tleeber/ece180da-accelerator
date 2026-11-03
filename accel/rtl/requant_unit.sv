@@ -9,6 +9,27 @@
 // Depends on: nothing
 // Used by:    conv_engine
 // Tested by:  tb/tb_requant.sv
-// Status:     NOT STARTED
+// Status:     IN PROGRESS (v1)
 // See also:   accel/DESIGN.md section 6
 // =============================================================================
+
+module requant_unit (
+    input  logic signed [31:0] sum_i,
+    input  logic signed [31:0] bias_i,
+    input  logic        [4:0]  shift_i,
+    output logic        [7:0]  byte_o
+);
+    wire signed [31:0] t = sum_i + bias_i;
+
+    wire [31:0] shifted = t >>> shift_i;
+
+    always_comb begin
+        if(t < 0) begin
+            byte_o = '0;
+        end else if (shifted > 8'd255) begin
+            byte_o = 8'd255;
+        end else begin
+            byte_o = shifted[7:0];
+        end
+    end
+endmodule
