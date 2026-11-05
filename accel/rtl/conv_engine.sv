@@ -146,12 +146,12 @@ module conv_engine # (
                 end
                 S_MAC: begin
                     if(mac_last) state <= S_WAIT_SUM;
-                    else if (ic_q < IN_C - 1) ic_q <= ic_q + 1'b1;
-                    else if (kx_q < K - 1) begin
+                    else if (IN_C > 1 && int'(ic_q) < IN_C - 1) ic_q <= ic_q + 1'b1;
+                    else if (kx_q < K_BITS'(K - 1)) begin
                         kx_q <= kx_q + 1'b1;
                         ic_q <= '0;
                     end
-                    else if (ky_q < K - 1) begin
+                    else if (ky_q < K_BITS'(K - 1)) begin
                         ky_q <= ky_q + 1'b1;
                         kx_q <= '0;
                         ic_q <= '0;
@@ -168,17 +168,17 @@ module conv_engine # (
                     ky_q <= '0;
                     kx_q <= '0;
                     ic_q <= '0;
-                    if(oc_q == OUT_C - 1 && ox_q == OUT_W - 1 && oy_q == OUT_W - 1) state <= S_DONE;
-                    else if (oc_q < OUT_C - 1) begin
+                    if(oc_q == OUT_C_BITS'(OUT_C - 1) && ox_q == OUT_W_BITS'(OUT_W - 1) && oy_q == OUT_W_BITS'(OUT_W - 1)) state <= S_DONE;
+                    else if (oc_q < OUT_C_BITS'(OUT_C - 1)) begin
                         oc_q <= oc_q + 1'b1;
                         state <= S_LOAD_BIAS;
                     end
-                    else if (ox_q < OUT_W - 1) begin
+                    else if (ox_q < OUT_W_BITS'(OUT_W - 1)) begin
                         ox_q <= ox_q + 1'b1;
                         oc_q <= '0;
                         state <= S_LOAD_BIAS;
                     end
-                    else if (oy_q < OUT_W - 1) begin
+                    else if (oy_q < OUT_W_BITS'(OUT_W - 1)) begin
                         oy_q <= oy_q + 1'b1;
                         ox_q <= '0;
                         oc_q <= '0;
@@ -191,15 +191,15 @@ module conv_engine # (
         end
     end
 
-    assign src_addr_o = ((oy_q + ky_q) * IN_W + (ox_q + kx_q)) * IN_C + ic_q;
-    assign wgt_addr_o = WGT_BASE + ((oc_q * K + ky_q) * K + kx_q) * IN_C + ic_q;
-    assign dst_addr_o = (oy_q * OUT_W + ox_q) * OUT_C + oc_q;
+    assign src_addr_o = 11'(((int'(oy_q) + int'(ky_q)) * IN_W + (int'(ox_q) + int'(kx_q))) * IN_C + int'(ic_q));
+    assign wgt_addr_o = 10'(WGT_BASE + ((int'(oc_q) * K + int'(ky_q)) * K + int'(kx_q)) * IN_C + int'(ic_q));
+    assign dst_addr_o = 11'((int'(oy_q) * OUT_W + int'(ox_q)) * OUT_C + int'(oc_q));
 
     assign mac_valid = (state == S_MAC);
     assign mac_first = (state == S_MAC) && (ky_q == 0) && (kx_q == 0) && (ic_q == 0);
-    assign mac_last = (state == S_MAC) && (ky_q == K - 1) && (kx_q == K - 1) && (ic_q == IN_C - 1);
+    assign mac_last = (state == S_MAC) && (ky_q == K_BITS'(K - 1)) && (kx_q == K_BITS'(K - 1)) && (ic_q == IN_C_BITS'(IN_C - 1));
 
-    assign par_addr_o = (state == S_LOAD_SHIFT) ? SHIFT_WORD : BIAS_WORD + oc_q;
+    assign par_addr_o = (state == S_LOAD_SHIFT) ? 5'(SHIFT_WORD) : 5'(BIAS_WORD + int'(oc_q));
 
     assign dst_wdata_o = requant_byte;
     assign dst_we_o = (state == S_WRITE);
