@@ -14,3 +14,19 @@
 // Status:     NOT STARTED
 // See also:   accel/DESIGN.md sections 5, 6
 // =============================================================================
+
+module pool_engine #(
+    parameter int IN_W  = 24,       // pool1: 24, pool2: 8
+    parameter int OUT_W = 12,       // pool1: 12, pool2: 4
+    parameter int C     = 3
+) (
+    input  logic        clk_i, rst_ni, start_i,
+    output logic        busy_o, done_o,
+    output logic [10:0] src_addr_o,
+    input  logic [7:0]  src_rdata_i,
+    output logic [10:0] dst_addr_o,
+    output logic [7:0]  dst_wdata_o,
+    output logic        dst_we_o
+);
+
+endmodule

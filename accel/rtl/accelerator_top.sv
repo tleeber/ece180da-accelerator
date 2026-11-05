@@ -11,7 +11,7 @@
 //             (+ acc_debug_if once the instructors publish it)
 // Depends on: conv_engine (x2), pool_engine (x2), fc_engine
 // Tested by:  tb/tb_handshake.sv (CSR protocol), tb/tb_top.sv (all six vectors)
-// Status:     IN PROGRESS
+// Status:     Version 2 Completed. This it untested and depends on the engines to be written.
 // See also:   accel/DESIGN.md sections 4, 7
 // =============================================================================
 module accelerator_top (
@@ -24,61 +24,269 @@ module accelerator_top (
 );
     import accelerator_cnn_pkg::*;
 
-    // PLACEHOLDERS
-    assign xmem.img_addr = '0;
-    assign xmem.wgt_addr = '0;
-    assign xmem.par_addr = '0;
+    // 1. STATES
+    typedef enum logic [3:0] { S_IDLE, S_CHECK, S_CLEAR_RES, S_CONV1, S_POOL1, S_CONV2, S_POOL2, S_FC, S_WRITE_RES, S_DONE, S_ERR_DONE } state_t;
+    state_t state, prev_state;
+    wire entered = (state != prev_state);
 
-    typedef enum logic [2:0] { S_IDLE, S_CHECK, S_RUN, S_DONE, S_ERR_DONE } state_t;
-    state_t state;
-
-    // CSR VALUE COPIES AND CYCLE METRICS
-    localparam int unsigned WORK_CYCLES = 3; // PLACEHOLDER, follow-up later
-
+    // 2. JOB REGISTERS
     logic [31:0] loc_q, len_q;
-    logic [$clog2(WORK_CYCLES+1)-1:0] run_count;
     logic [31:0] num_cycles_q;
+    logic [RES_ADDR_W-1:0] res_count;
 
-    // VALID TASK CHECK
     wire job_ok = (len_q == IMG_PIXELS) && (loc_q <= (IMG_MEM_BYTES - IMG_PIXELS));
 
-    // FINITE STATE MACHINE
+    logic wr_phase;
+    logic [3:0] digit_q;
+
+    // LOCAL MEMORY DECLARATIONS
+    logic [ACT_A_ADDR_W-1:0] act_a_raddr, act_a_waddr;
+    logic [7:0] act_a_wdata, act_a_rdata;
+    logic act_a_we;
+
+    logic [ACT_B_ADDR_W-1:0] act_b_raddr, act_b_waddr;
+    logic [7:0] act_b_wdata, act_b_rdata;
+    logic act_b_we;
+
+    logic [RES_ADDR_W-1:0] res_waddr;
+    logic [31:0] res_wdata;
+    logic res_we;
+
+    wire busy = state inside {S_CHECK, S_CLEAR_RES, S_CONV1, S_POOL1, S_CONV2, S_POOL2, S_FC, S_WRITE_RES};
+
+    // 3. ENGINE START/DONE SIGNALS
+    logic conv1_done, pool1_done, conv2_done, pool2_done, fc_done;
+
+    wire conv1_start = (state == S_CONV1) && entered;
+    wire pool1_start = (state == S_POOL1) && entered;
+    wire conv2_start = (state == S_CONV2) && entered;
+    wire pool2_start = (state == S_POOL2) && entered;
+    wire fc_start = (state == S_FC) && entered;
+
+    logic [10:0] c1_src_addr, c1_dst_addr;
+    logic [9:0]  c1_wgt_addr;
+    logic [4:0]  c1_par_addr;
+    logic [7:0]  c1_dst_wdata;
+    logic        c1_dst_we;
+
+    logic [10:0] p1_src_addr, p1_dst_addr;
+    logic [7:0]  p1_dst_wdata;
+    logic        p1_dst_we;
+
+    logic [10:0] c2_src_addr, c2_dst_addr;
+    logic [9:0]  c2_wgt_addr;
+    logic [4:0]  c2_par_addr;
+    logic [7:0]  c2_dst_wdata;
+    logic        c2_dst_we;
+
+    logic [10:0] p2_src_addr, p2_dst_addr;
+    logic [7:0]  p2_dst_wdata;
+    logic        p2_dst_we;
+
+    logic [10:0] f_src_addr;
+    logic [9:0]  f_wgt_addr;
+    logic [4:0]  f_par_addr;
+    logic [3:0]  f_res_addr;
+    logic [31:0] f_res_wdata;
+    logic [3:0]  f_argmax;
+    logic        f_res_we;
+
+conv_engine #(
+    .IN_W(28), .IN_C(1), .OUT_W(24), .OUT_C(3), .K(5),
+    .WGT_BASE(WGT_CONV1_BASE), .BIAS_WORD(PAR_CONV1_B), .SHIFT_WORD(PAR_SHIFT1)
+) u_conv1 (
+    .clk_i(clk_i), .rst_ni(rst_ni), .start_i(conv1_start), .done_o(conv1_done),
+    .src_addr_o(c1_src_addr), .src_rdata_i(xmem.img_rdata),
+    .wgt_addr_o(c1_wgt_addr), .wgt_rdata_i(xmem.wgt_rdata),
+    .par_addr_o(c1_par_addr), .par_rdata_i(xmem.par_rdata),
+    .dst_addr_o(c1_dst_addr), .dst_wdata_o(c1_dst_wdata), .dst_we_o(c1_dst_we)
+);
+
+pool_engine #(
+    .IN_W(24), .OUT_W(12), .C(3)
+) u_pool1 (
+    .clk_i(clk_i), .rst_ni(rst_ni), .start_i(pool1_start), .done_o(pool1_done), .busy_o(),
+    .src_addr_o(p1_src_addr), .src_rdata_i(act_a_rdata),
+    .dst_addr_o(p1_dst_addr), .dst_wdata_o(p1_dst_wdata), .dst_we_o(p1_dst_we)
+);
+
+conv_engine #(
+    .IN_W(12), .IN_C(3), .OUT_W(8), .OUT_C(3), .K(5),
+    .WGT_BASE(WGT_CONV2_BASE), .BIAS_WORD(PAR_CONV2_B), .SHIFT_WORD(PAR_SHIFT2)
+) u_conv2 (
+    .clk_i(clk_i), .rst_ni(rst_ni), .start_i(conv2_start), .done_o(conv2_done),
+    .src_addr_o(c2_src_addr), .src_rdata_i(act_b_rdata),
+    .wgt_addr_o(c2_wgt_addr), .wgt_rdata_i(xmem.wgt_rdata),
+    .par_addr_o(c2_par_addr), .par_rdata_i(xmem.par_rdata),
+    .dst_addr_o(c2_dst_addr), .dst_wdata_o(c2_dst_wdata), .dst_we_o(c2_dst_we)
+);
+
+pool_engine #(
+    .IN_W(8), .OUT_W(4), .C(3)
+) u_pool2 (
+    .clk_i(clk_i), .rst_ni(rst_ni), .start_i(pool2_start), .done_o(pool2_done), .busy_o(),
+    .src_addr_o(p2_src_addr), .src_rdata_i(act_a_rdata),
+    .dst_addr_o(p2_dst_addr), .dst_wdata_o(p2_dst_wdata), .dst_we_o(p2_dst_we)
+);
+
+fc_engine u_fc (
+    .clk_i(clk_i), .rst_ni(rst_ni), .start_i(fc_start), .done_o(fc_done), .busy_o(),
+    .src_addr_o(f_src_addr), .src_rdata_i(act_b_rdata),
+    .wgt_addr_o(f_wgt_addr), .wgt_rdata_i(xmem.wgt_rdata),
+    .par_addr_o(f_par_addr), .par_rdata_i(xmem.par_rdata),
+    .res_addr_o(f_res_addr), .res_wdata_o(f_res_wdata), .res_we_o(f_res_we),
+    .argmax_o(f_argmax)
+);
+    
+    // 4. INTERNAL MEMORIES
+    logic [7:0] act_a [ACT_A_BYTES];
+    logic [7:0] act_b [ACT_B_BYTES];
+    logic [31:0] res [RES_WORDS];
+
+    // 5. MEMORY PORTS
+    assign act_a_rdata = act_a[act_a_raddr];
+    assign act_b_rdata = act_b[act_b_raddr];
+
+    always_ff @(posedge clk_i) begin
+        if (act_a_we) act_a[act_a_waddr] <= act_a_wdata;
+    end
+
+    always_ff @(posedge clk_i) begin
+        if (act_b_we) act_b[act_b_waddr] <= act_b_wdata;
+    end
+
+    always_ff @(posedge clk_i) begin
+        if (res_we) res[res_waddr] <= res_wdata;
+    end
+
+    // 6. PORT MUXES
+    always_comb begin
+        // defaults: everything idle
+        xmem.img_addr = '0;  xmem.wgt_addr = '0;  xmem.par_addr = '0;
+        act_a_raddr = '0;  act_a_waddr = '0;  act_a_wdata = '0;  act_a_we = 1'b0;
+        act_b_raddr = '0;  act_b_waddr = '0;  act_b_wdata = '0;  act_b_we = 1'b0;
+        res_waddr = '0;    res_wdata = '0;    res_we = 1'b0;
+
+        case (state)
+            S_CHECK: begin
+                res_waddr = RES_ADDR_W'(RES_MAGIC);
+                res_wdata = '0;
+                res_we = 1'b1;
+            end
+            S_CLEAR_RES: begin
+                res_waddr = res_count;
+                res_wdata = '0;
+                res_we = 1'b1;
+            end
+            S_CONV1: begin
+                xmem.img_addr = c1_src_addr + loc_q[10:0];
+                xmem.wgt_addr = c1_wgt_addr;
+                xmem.par_addr = c1_par_addr;
+                act_a_waddr = c1_dst_addr;
+                act_a_wdata = c1_dst_wdata;
+                act_a_we = c1_dst_we;
+            end
+            S_POOL1: begin
+                act_a_raddr = p1_src_addr;
+                act_b_waddr = p1_dst_addr[ACT_B_ADDR_W-1:0];
+                act_b_wdata = p1_dst_wdata;
+                act_b_we = p1_dst_we;
+            end
+            S_CONV2: begin
+                act_b_raddr = c2_src_addr[ACT_B_ADDR_W-1:0];
+                xmem.wgt_addr = c2_wgt_addr;
+                xmem.par_addr = c2_par_addr;
+                act_a_waddr = c2_dst_addr;
+                act_a_wdata = c2_dst_wdata;
+                act_a_we = c2_dst_we;
+            end
+            S_POOL2: begin
+                act_a_raddr = p2_src_addr;
+                act_b_waddr = p2_dst_addr[ACT_B_ADDR_W-1:0];
+                act_b_wdata = p2_dst_wdata;
+                act_b_we = p2_dst_we;
+            end
+            S_FC: begin
+                act_b_raddr = f_src_addr[ACT_B_ADDR_W-1:0];
+                xmem.wgt_addr = f_wgt_addr;
+                xmem.par_addr = f_par_addr;
+                res_waddr = f_res_addr;
+                res_wdata = f_res_wdata;
+                res_we = f_res_we;
+            end
+            S_WRITE_RES: begin
+                res_we = 1'b1;
+                if (!wr_phase) begin
+                    res_waddr = RES_ADDR_W'(RES_ARGMAX);
+                    res_wdata = {28'd0, digit_q};
+                end else begin
+                    res_waddr = RES_ADDR_W'(RES_MAGIC);
+                    res_wdata = MAGIC;
+                end
+            end
+            default: ;
+        endcase
+    end
+
+    // 7. SEQUENCER
     always_ff @(posedge clk_i or negedge rst_ni) begin
         if (!rst_ni) begin
             state <= S_IDLE;
             loc_q <= '0;
             len_q <= '0;
-            run_count <= '0;
+            res_count <= '0;
             num_cycles_q <= '0;
+            prev_state <= S_IDLE;
+            wr_phase <= '0;
         end else begin
+            prev_state <= state;
+            if (busy) num_cycles_q <= num_cycles_q + 1'b1;
             case (state)
                 S_IDLE: if(csr.activate) begin
                     loc_q <= csr.memory_location;
                     len_q <= csr.length;
-                    run_count <= 0;
-                    num_cycles_q <= 0;
+                    res_count <= '0;
+                    num_cycles_q <= '0;
                     state <= S_CHECK;
                 end
-                S_RUN: begin
-                    run_count <= run_count + 1'd1;
-                    num_cycles_q <= num_cycles_q + 1'b1;
-                    if(run_count == (WORK_CYCLES - 1)) state <= S_DONE;
-                end
                 S_CHECK: if(job_ok) begin
-                    state <= S_RUN;
+                    state <= S_CLEAR_RES;
                 end else begin
                     state <= S_ERR_DONE;
                 end
-                S_ERR_DONE, S_DONE: if(!csr.activate) state <= S_IDLE;
+                S_CLEAR_RES: begin
+                    res_count <= res_count + 1;
+                    if (res_count == RES_ADDR_W'(RES_WORDS - 1)) begin
+                        state <= S_CONV1;
+                    end
+                end
+                S_CONV1: if(conv1_done) state <= S_POOL1;
+                S_POOL1: if(pool1_done) state <= S_CONV2;
+                S_CONV2: if(conv2_done) state <= S_POOL2;
+                S_POOL2: if(pool2_done) state <= S_FC;
+                S_FC: if(fc_done) begin
+                    digit_q <= f_argmax;
+                    state <= S_WRITE_RES;
+                end
+                S_WRITE_RES: begin
+                    wr_phase <= 1'b1;
+                    if (wr_phase) begin
+                        state <= S_DONE;
+                        wr_phase <= 1'b0;
+                    end
+                end
+                S_ERR_DONE, S_DONE: if(!csr.activate) begin
+                    state <= S_IDLE;
+                end
                 default: state <= S_IDLE;
             endcase
         end
-
     end
 
-    // CSR HANDSHAKE AND DEBUG METRICS
+    // 8. OUTPUTS
     assign csr.done = (state == S_DONE) || (state == S_ERR_DONE);
     assign csr.error = (state == S_ERR_DONE);
-    assign dbg_busy_o = (state == S_RUN) || (state == S_CHECK);
+    assign dbg_busy_o = busy;
     assign dbg_cycles_o = num_cycles_q;
+    
 endmodule

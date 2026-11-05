@@ -14,3 +14,19 @@
 // Status:     NOT STARTED
 // See also:   accel/DESIGN.md sections 5, 6
 // =============================================================================
+module fc_engine (
+    input  logic        clk_i, rst_ni, start_i,
+    output logic        busy_o, done_o,
+    output logic [10:0] src_addr_o,
+    input  logic [7:0]  src_rdata_i,
+    output logic [9:0]  wgt_addr_o,
+    input  logic [7:0]  wgt_rdata_i,
+    output logic [4:0]  par_addr_o,
+    input  logic [31:0] par_rdata_i,
+    output logic [3:0]  res_addr_o,
+    output logic [31:0] res_wdata_o,
+    output logic        res_we_o,
+    output logic [3:0]  argmax_o
+);
+
+endmodule
