@@ -30,6 +30,7 @@ module conv_engine # (
     input logic rst_ni,
     input logic start_i,
     output logic done_o,
+    output logic busy_o,
 
     output logic [10:0] src_addr_o,
     input logic [7:0] src_rdata_i,
@@ -204,6 +205,7 @@ module conv_engine # (
     assign dst_wdata_o = requant_byte;
     assign dst_we_o = (state == S_WRITE);
 
+    assign busy_o = (state != S_IDLE) && (state != S_DONE);
     assign done_o = (state == S_DONE);
 
 

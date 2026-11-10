@@ -95,7 +95,7 @@ conv_engine #(
     .IN_W(28), .IN_C(1), .OUT_W(24), .OUT_C(3), .K(5),
     .WGT_BASE(WGT_CONV1_BASE), .BIAS_WORD(PAR_CONV1_B), .SHIFT_WORD(PAR_SHIFT1)
 ) u_conv1 (
-    .clk_i(clk_i), .rst_ni(rst_ni), .start_i(conv1_start), .done_o(conv1_done),
+    .clk_i(clk_i), .rst_ni(rst_ni), .start_i(conv1_start), .done_o(conv1_done), .busy_o(),
     .src_addr_o(c1_src_addr), .src_rdata_i(xmem.img_rdata),
     .wgt_addr_o(c1_wgt_addr), .wgt_rdata_i(xmem.wgt_rdata),
     .par_addr_o(c1_par_addr), .par_rdata_i(xmem.par_rdata),
@@ -114,7 +114,7 @@ conv_engine #(
     .IN_W(12), .IN_C(3), .OUT_W(8), .OUT_C(3), .K(5),
     .WGT_BASE(WGT_CONV2_BASE), .BIAS_WORD(PAR_CONV2_B), .SHIFT_WORD(PAR_SHIFT2)
 ) u_conv2 (
-    .clk_i(clk_i), .rst_ni(rst_ni), .start_i(conv2_start), .done_o(conv2_done),
+    .clk_i(clk_i), .rst_ni(rst_ni), .start_i(conv2_start), .done_o(conv2_done), .busy_o(),
     .src_addr_o(c2_src_addr), .src_rdata_i(act_b_rdata),
     .wgt_addr_o(c2_wgt_addr), .wgt_rdata_i(xmem.wgt_rdata),
     .par_addr_o(c2_par_addr), .par_rdata_i(xmem.par_rdata),
