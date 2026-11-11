@@ -12,7 +12,8 @@
 // Note:       This harness was checked against a behavioral conv1 model (it
 //             passed) and against a deliberately broken one (it reported the
 //             exact bad pixel). A failure here means your RTL is wrong.
-// Status:     DONE (harness); waiting for rtl/conv_engine.sv
+// Status:     DONE (harness). conv_engine has no src_base_i port, so this bench
+//             adds the image offset itself, exactly as accelerator_top does.
 // =============================================================================
 module tb_conv1;
     import accelerator_cnn_pkg::*;
@@ -35,14 +36,16 @@ module tb_conv1;
     logic [7:0]  dst_wdata;
     logic        dst_we;
 
-    assign xmem_if.img_addr = src_addr;
+    // conv_engine has no base-address port: accelerator_top adds the job's image
+    // offset (loc_q) to the engine's address. The testbench does the same here.
+    assign xmem_if.img_addr = src_addr + src_base;
     assign xmem_if.wgt_addr = wgt_addr;
     assign xmem_if.par_addr = par_addr;
 
     conv_engine #(.IN_W(28), .IN_C(1), .OUT_W(24), .OUT_C(3), .K(5),
                   .WGT_BASE(0), .BIAS_WORD(4), .SHIFT_WORD(2)) dut (
         .clk_i(clk), .rst_ni(rst_n),
-        .start_i(start), .src_base_i(src_base),
+        .start_i(start),
         .busy_o(busy), .done_o(done),
         .src_addr_o(src_addr), .src_rdata_i(xmem_if.img_rdata),
         .wgt_addr_o(wgt_addr), .wgt_rdata_i(xmem_if.wgt_rdata),
@@ -51,6 +54,18 @@ module tb_conv1;
     );
 
     // ----- capture every write the engine makes
+    // ----- address-range guards (while the engine is busy) -------------------
+    //   image reads stay inside the 784-pixel image (offset is added outside),
+    //   weight reads stay inside conv1's 75 weights, parameter reads are only
+    //   shift1 and the three conv1 biases.
+    int bad_ranges;
+    always @(posedge clk) if (busy) begin
+        if (int'(src_addr) >= IMG_PIXELS)                                        bad_ranges++;
+        if (int'(wgt_addr) <  WGT_CONV1_BASE || int'(wgt_addr) >= WGT_CONV1_BASE + C1_W_COUNT) bad_ranges++;
+        if (!(int'(par_addr) == PAR_SHIFT1 ||
+              (int'(par_addr) >= PAR_CONV1_B && int'(par_addr) < PAR_CONV1_B + C1_OC))) bad_ranges++;
+    end
+
     logic [7:0] dst_mem [0:2047];
     logic       written [0:2047];
     logic       clear_mem;
@@ -79,6 +94,7 @@ module tb_conv1;
             @(negedge clk); clear_mem = 1'b0;
 
             src_base = off;
+            bad_ranges = 0;
             start    = 1'b1;
             @(negedge clk);
             start    = 1'b0;
@@ -106,6 +122,14 @@ module tb_conv1;
                     if (errors < 10) $display("    MISMATCH idx %0d (oy=%0d ox=%0d oc=%0d): got %0d expected %0d",
                                               i, i/72, (i/3)%24, i%3, dst_mem[i], golden[i]);
                 end
+            end
+            if (bad_ranges != 0) begin
+                $display("    FAIL %s: %0d out-of-range image/weight/param reads", dir, bad_ranges);
+                errors++;
+            end
+            if (busy) begin
+                $display("    FAIL %s: busy_o still high after done", dir);
+                errors++;
             end
             total_errors += errors;
             if (errors == 0) $display("  ok   %-26s %0d cycles", dir, cycles);
