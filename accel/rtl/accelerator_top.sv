@@ -32,6 +32,7 @@ module accelerator_top (
     // 2. JOB REGISTERS
     logic [31:0] loc_q, len_q;
     logic [31:0] num_cycles_q;
+    logic [31:0] cnt_ldr, cnt_conv1, cnt_pool1, cnt_conv2, cnt_pool2, cnt_fc, cnt_hs;
     logic [RES_ADDR_W-1:0] res_count;
 
     wire job_ok = (len_q == IMG_PIXELS) && (loc_q <= (IMG_MEM_BYTES - IMG_PIXELS));
@@ -53,6 +54,7 @@ module accelerator_top (
     logic res_we;
 
     wire busy = state inside {S_CHECK, S_CLEAR_RES, S_CONV1, S_POOL1, S_CONV2, S_POOL2, S_FC, S_WRITE_RES};
+    wire job_start = (state == S_IDLE) && csr.activate;
 
     // 3. ENGINE START/DONE SIGNALS
     logic conv1_done, pool1_done, conv2_done, pool2_done, fc_done;
@@ -228,7 +230,7 @@ fc_engine u_fc (
         endcase
     end
 
-    // 7. SEQUENCER
+    // 7a. SEQUENCER
     always_ff @(posedge clk_i or negedge rst_ni) begin
         if (!rst_ni) begin
             state <= S_IDLE;
@@ -279,6 +281,37 @@ fc_engine u_fc (
                     state <= S_IDLE;
                 end
                 default: state <= S_IDLE;
+            endcase
+        end
+    end
+
+    // 7b. DEBUG COUNTERS
+    always_ff @(posedge clk_i or negedge rst_ni) begin
+        if (!rst_ni) begin
+            cnt_ldr <= '0;
+            cnt_conv1 <= '0;
+            cnt_pool1 <= '0;
+            cnt_conv2 <= '0;
+            cnt_pool2 <= '0;
+            cnt_fc <= '0;
+            cnt_hs <= '0;
+        end else if (job_start) begin
+            cnt_ldr <= '0;
+            cnt_conv1 <= '0;
+            cnt_pool1 <= '0;
+            cnt_conv2 <= '0;
+            cnt_pool2 <= '0;
+            cnt_fc <= '0;
+            cnt_hs <= '0;
+        end else begin
+            case (state)
+                S_CHECK, S_CLEAR_RES, S_WRITE_RES: cnt_hs <= cnt_hs + 1'b1;
+                S_CONV1: cnt_conv1 <= cnt_conv1 + 1'b1;
+                S_POOL1: cnt_pool1 <= cnt_pool1 + 1'b1;
+                S_CONV2: cnt_conv2 <= cnt_conv2 + 1'b1;
+                S_POOL2: cnt_pool2 <= cnt_pool2 + 1'b1;
+                S_FC: cnt_fc <= cnt_fc + 1'b1;
+                default: ;
             endcase
         end
     end

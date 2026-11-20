@@ -17,6 +17,9 @@
 //                nothing outside the 784-pixel window is read.
 //             4. Same job twice; a bad job (error) clears MAGIC; recovery job.
 //             5. dbg_cycles_o equals the number of cycles dbg_busy_o was high.
+//             6. The top's debug counters (dut.cnt_*) add up to dbg_cycles_o, and each
+//                engine stage equals that engine's busy_o cycles plus 2 (the start-pulse
+//                cycle and the done cycle, when busy_o is low). Prints them per vector.
 // Run:        sh accel/run.sh tb_top
 // Prints:     ok/FAIL per case with cycles, then ACCEL PASS / ACCEL FAIL
 // Status:     DONE (harness)
@@ -121,6 +124,20 @@ module tb_top;
         prev_busy = dbg_busy;
     end
 
+    // ----- per-engine busy-cycle counters (cross-check for dut.cnt_*) -------------
+    int eb_conv1 = 0;
+    int eb_pool1 = 0;
+    int eb_conv2 = 0;
+    int eb_pool2 = 0;
+    int eb_fc    = 0;
+    always @(posedge clk) begin
+        if (dut.u_conv1.busy_o) eb_conv1++;
+        if (dut.u_pool1.busy_o) eb_pool1++;
+        if (dut.u_conv2.busy_o) eb_conv2++;
+        if (dut.u_pool2.busy_o) eb_pool2++;
+        if (dut.u_fc.busy_o)    eb_fc++;
+    end
+
     int total_errors = 0;
     int cyc;
 
@@ -148,6 +165,7 @@ module tb_top;
             // overwrite a word would still look correct.
             for (int i = 0; i < RES_WORDS; i++) dut.res[i] = 32'hDEAD_BEE0 + i;
             busy_cnt = 0; busy_rises = 0;
+            eb_conv1 = 0; eb_pool1 = 0; eb_conv2 = 0; eb_pool2 = 0; eb_fc = 0;
             cycles = 0; guard = 0;
             @(negedge clk);
             csr_if.memory_location = loc;
@@ -188,6 +206,16 @@ module tb_top;
             repeat (2) @(posedge clk);
         end
     endtask
+
+    // One engine stage: its state counter must equal the engine's busy_o cycles + 2.
+    // Returns 1 on a mismatch (and prints which stage), else 0.
+    function automatic int stage_err(input string name, input logic [31:0] cnt, input int eb);
+        if (int'(cnt) != eb + 2) begin
+            $display("    MISMATCH cnt_%s = %0d but %s busy_o was high %0d cycles (+2 expected)", name, cnt, name, eb);
+            return 1;
+        end
+        return 0;
+    endfunction
 
     // Compare everything observable after a successful job against one vector's golden files.
     task automatic check_all(input string dir, output int errors);
@@ -239,6 +267,23 @@ module tb_top;
                 errors++;
                 $display("    FAIL dbg_busy_o rose %0d times during one job (expected 1)", busy_rises);
             end
+
+            // debug counters: they must add up to dbg_cycles_o ...
+            begin
+                longint unsigned cnt_sum;
+                cnt_sum = 64'(dut.cnt_ldr) + 64'(dut.cnt_conv1) + 64'(dut.cnt_pool1) + 64'(dut.cnt_conv2)
+                        + 64'(dut.cnt_pool2) + 64'(dut.cnt_fc) + 64'(dut.cnt_hs);
+                if (cnt_sum != 64'(dbg_cycles)) begin
+                    errors++;
+                    $display("    MISMATCH debug counters add up to %0d but dbg_cycles_o = %0d", cnt_sum, dbg_cycles);
+                end
+            end
+            // ... and each engine stage must match that engine's own busy_o
+            errors += stage_err("conv1", dut.cnt_conv1, eb_conv1);
+            errors += stage_err("pool1", dut.cnt_pool1, eb_pool1);
+            errors += stage_err("conv2", dut.cnt_conv2, eb_conv2);
+            errors += stage_err("pool2", dut.cnt_pool2, eb_pool2);
+            errors += stage_err("fc",    dut.cnt_fc,    eb_fc);
         end
     endtask
 
@@ -261,6 +306,8 @@ module tb_top;
             total_errors += e;
             if (e == 0) $display("  ok   %-46s %7d cycles", dir, cyc);
             else        $display("  FAIL %-46s %0d problems", dir, e);
+            $display("         cycles by stage: hs=%0d conv1=%0d pool1=%0d conv2=%0d pool2=%0d fc=%0d ldr=%0d",
+                     dut.cnt_hs, dut.cnt_conv1, dut.cnt_pool1, dut.cnt_conv2, dut.cnt_pool2, dut.cnt_fc, dut.cnt_ldr);
         end
     endtask
 
