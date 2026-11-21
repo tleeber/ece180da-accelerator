@@ -23,10 +23,11 @@ module accelerator_top (
     output logic [31:0] dbg_cycles_o
 );
     import accelerator_cnn_pkg::*;
+    import accel_cfg_pkg::*;
     cfg_check u_cfg_check();   // build-time knob checks (accel_cfg_pkg.sv)
 
     // 1. STATES
-    typedef enum logic [3:0] { S_IDLE, S_CHECK, S_CLEAR_RES, S_CONV1, S_POOL1, S_CONV2, S_POOL2, S_FC, S_WRITE_RES, S_DONE, S_ERR_DONE } state_t;
+    typedef enum logic [3:0] { S_IDLE, S_CHECK, S_CLEAR_RES, S_LOADW, S_CONV1, S_POOL1, S_LDW2, S_CONV2, S_POOL2, S_LDWF, S_FC, S_WRITE_RES, S_DONE, S_ERR_DONE } state_t;
     state_t state, prev_state;
     wire entered = (state != prev_state);
 
@@ -54,7 +55,7 @@ module accelerator_top (
     logic [31:0] res_wdata;
     logic res_we;
 
-    wire busy = state inside {S_CHECK, S_CLEAR_RES, S_CONV1, S_POOL1, S_CONV2, S_POOL2, S_FC, S_WRITE_RES};
+    wire busy = state inside {S_CHECK, S_CLEAR_RES, S_LOADW, S_CONV1, S_POOL1, S_LDW2, S_CONV2, S_POOL2, S_LDWF, S_FC, S_WRITE_RES};
     wire job_start = (state == S_IDLE) && csr.activate;
 
     // 3. ENGINE START/DONE SIGNALS
@@ -94,14 +95,39 @@ module accelerator_top (
     logic [3:0]  f_argmax;
     logic        f_res_we;
 
+    // 3a. WEIGHT LOADER
+    logic ldr_flush, ldr_req, ldr_busy;
+    layer_e ldr_layer;
+    logic [2:0] ldr_ready;
+    logic [WGT_ADDR_W-1:0] ldr_wgt_addr;
+    logic [7:0] ldr_wgt_rdata;
+    logic [PARAM_ADDR_W-1:0] ldr_par_addr;
+    logic [31:0] ldr_par_rdata;
+
+    // Flush at the end of a good check; request conv1 on entering S_LOADW,
+    // conv2 on entering S_CONV1, fc on entering S_CONV2.
+    assign ldr_flush = (state == S_CHECK) && job_ok;
+    assign ldr_req = entered && (state == S_LOADW || state == S_CONV1 || state == S_CONV2);
+    assign ldr_layer = (state == S_LOADW) ? LAYER_CONV1 : (state == S_CONV1) ? LAYER_CONV2 : LAYER_FC;
+
+    weight_loader u_ldr (
+        .clk_i(clk_i), .rst_ni(rst_ni),
+        .ldr_flush_i(ldr_flush), .ldr_req_i(ldr_req), .ldr_layer_i(ldr_layer),
+        .ldr_busy_o(ldr_busy), .ldr_ready_o(ldr_ready),
+        .wgt_addr_i(ldr_wgt_addr), .wgt_rdata_o(ldr_wgt_rdata),
+        .par_addr_i(ldr_par_addr), .par_rdata_o(ldr_par_rdata),
+        .ext_wgt_addr_o(xmem.wgt_addr), .ext_wgt_rdata_i(xmem.wgt_rdata),
+        .ext_par_addr_o(xmem.par_addr), .ext_par_rdata_i(xmem.par_rdata)
+    );
+
 conv_engine #(
     .IN_W(28), .IN_C(1), .OUT_W(24), .OUT_C(3), .K(5),
     .WGT_BASE(WGT_CONV1_BASE), .BIAS_WORD(PAR_CONV1_B), .SHIFT_WORD(PAR_SHIFT1)
 ) u_conv1 (
     .clk_i(clk_i), .rst_ni(rst_ni), .start_i(conv1_start), .done_o(conv1_done), .busy_o(),
     .src_addr_o(c1_src_addr), .src_rdata_i(xmem.img_rdata),
-    .wgt_addr_o(c1_wgt_addr), .wgt_rdata_i(xmem.wgt_rdata),
-    .par_addr_o(c1_par_addr), .par_rdata_i(xmem.par_rdata),
+    .wgt_addr_o(c1_wgt_addr), .wgt_rdata_i(ldr_wgt_rdata),
+    .par_addr_o(c1_par_addr), .par_rdata_i(ldr_par_rdata),
     .dst_addr_o(c1_dst_addr), .dst_wdata_o(c1_dst_wdata), .dst_we_o(c1_dst_we)
 );
 
@@ -119,8 +145,8 @@ conv_engine #(
 ) u_conv2 (
     .clk_i(clk_i), .rst_ni(rst_ni), .start_i(conv2_start), .done_o(conv2_done), .busy_o(),
     .src_addr_o(c2_src_addr), .src_rdata_i(act_b_rdata),
-    .wgt_addr_o(c2_wgt_addr), .wgt_rdata_i(xmem.wgt_rdata),
-    .par_addr_o(c2_par_addr), .par_rdata_i(xmem.par_rdata),
+    .wgt_addr_o(c2_wgt_addr), .wgt_rdata_i(ldr_wgt_rdata),
+    .par_addr_o(c2_par_addr), .par_rdata_i(ldr_par_rdata),
     .dst_addr_o(c2_dst_addr), .dst_wdata_o(c2_dst_wdata), .dst_we_o(c2_dst_we)
 );
 
@@ -135,8 +161,8 @@ pool_engine #(
 fc_engine u_fc (
     .clk_i(clk_i), .rst_ni(rst_ni), .start_i(fc_start), .done_o(fc_done), .busy_o(),
     .src_addr_o(f_src_addr), .src_rdata_i(act_b_rdata),
-    .wgt_addr_o(f_wgt_addr), .wgt_rdata_i(xmem.wgt_rdata),
-    .par_addr_o(f_par_addr), .par_rdata_i(xmem.par_rdata),
+    .wgt_addr_o(f_wgt_addr), .wgt_rdata_i(ldr_wgt_rdata),
+    .par_addr_o(f_par_addr), .par_rdata_i(ldr_par_rdata),
     .res_addr_o(f_res_addr), .res_wdata_o(f_res_wdata), .res_we_o(f_res_we),
     .argmax_o(f_argmax)
 );
@@ -165,7 +191,7 @@ fc_engine u_fc (
     // 6. PORT MUXES
     always_comb begin
         // defaults: everything idle
-        xmem.img_addr = '0;  xmem.wgt_addr = '0;  xmem.par_addr = '0;
+        xmem.img_addr = '0;  ldr_wgt_addr = '0;  ldr_par_addr = '0;
         act_a_raddr = '0;  act_a_waddr = '0;  act_a_wdata = '0;  act_a_we = 1'b0;
         act_b_raddr = '0;  act_b_waddr = '0;  act_b_wdata = '0;  act_b_we = 1'b0;
         res_waddr = '0;    res_wdata = '0;    res_we = 1'b0;
@@ -183,8 +209,8 @@ fc_engine u_fc (
             end
             S_CONV1: begin
                 xmem.img_addr = c1_src_addr + loc_q[10:0];
-                xmem.wgt_addr = c1_wgt_addr;
-                xmem.par_addr = c1_par_addr;
+                ldr_wgt_addr = c1_wgt_addr;
+                ldr_par_addr = c1_par_addr;
                 act_a_waddr = c1_dst_addr;
                 act_a_wdata = c1_dst_wdata;
                 act_a_we = c1_dst_we;
@@ -197,8 +223,8 @@ fc_engine u_fc (
             end
             S_CONV2: begin
                 act_b_raddr = c2_src_addr[ACT_B_ADDR_W-1:0];
-                xmem.wgt_addr = c2_wgt_addr;
-                xmem.par_addr = c2_par_addr;
+                ldr_wgt_addr = c2_wgt_addr;
+                ldr_par_addr = c2_par_addr;
                 act_a_waddr = c2_dst_addr;
                 act_a_wdata = c2_dst_wdata;
                 act_a_we = c2_dst_we;
@@ -211,8 +237,8 @@ fc_engine u_fc (
             end
             S_FC: begin
                 act_b_raddr = f_src_addr[ACT_B_ADDR_W-1:0];
-                xmem.wgt_addr = f_wgt_addr;
-                xmem.par_addr = f_par_addr;
+                ldr_wgt_addr = f_wgt_addr;
+                ldr_par_addr = f_par_addr;
                 res_waddr = f_res_addr;
                 res_wdata = f_res_wdata;
                 res_we = f_res_we;
@@ -260,13 +286,16 @@ fc_engine u_fc (
                 S_CLEAR_RES: begin
                     res_count <= res_count + 1;
                     if (res_count == RES_ADDR_W'(RES_WORDS - 1)) begin
-                        state <= S_CONV1;
+                        state <= S_LOADW;
                     end
                 end
+                S_LOADW: if(ldr_ready[LAYER_CONV1]) state <= S_CONV1;
                 S_CONV1: if(conv1_done) state <= S_POOL1;
-                S_POOL1: if(pool1_done) state <= S_CONV2;
+                S_POOL1: if(pool1_done) state <= ldr_ready[LAYER_CONV2] ? S_CONV2 : S_LDW2;
+                S_LDW2: if(ldr_ready[LAYER_CONV2]) state <= S_CONV2;
                 S_CONV2: if(conv2_done) state <= S_POOL2;
-                S_POOL2: if(pool2_done) state <= S_FC;
+                S_POOL2: if(pool2_done) state <= ldr_ready[LAYER_FC] ? S_FC : S_LDWF;
+                S_LDWF: if(ldr_ready[LAYER_FC]) state <= S_FC;
                 S_FC: if(fc_done) begin
                     digit_q <= f_argmax;
                     state <= S_WRITE_RES;
@@ -307,6 +336,7 @@ fc_engine u_fc (
         end else begin
             case (state)
                 S_CHECK, S_CLEAR_RES, S_WRITE_RES: cnt_hs <= cnt_hs + 1'b1;
+                S_LOADW, S_LDW2, S_LDWF: cnt_ldr <= cnt_ldr + 1'b1;
                 S_CONV1: cnt_conv1 <= cnt_conv1 + 1'b1;
                 S_POOL1: cnt_pool1 <= cnt_pool1 + 1'b1;
                 S_CONV2: cnt_conv2 <= cnt_conv2 + 1'b1;
