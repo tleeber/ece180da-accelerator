@@ -23,6 +23,7 @@ module accelerator_top (
     output logic [31:0] dbg_cycles_o
 );
     import accelerator_cnn_pkg::*;
+    cfg_check u_cfg_check();   // build-time knob checks (accel_cfg_pkg.sv)
 
     // 1. STATES
     typedef enum logic [3:0] { S_IDLE, S_CHECK, S_CLEAR_RES, S_CONV1, S_POOL1, S_CONV2, S_POOL2, S_FC, S_WRITE_RES, S_DONE, S_ERR_DONE } state_t;
