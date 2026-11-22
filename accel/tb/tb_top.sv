@@ -23,7 +23,7 @@
 // Run:        sh accel/run.sh tb_top
 // Prints:     ok/FAIL per case with cycles, then ACCEL PASS / ACCEL FAIL
 // Status:     DONE (harness)
-// Note:       Reads the top's internals (dut.res, dut.act_a, dut.act_b and the
+// Note:       Reads the top's internals (dut.res, dut.u_act_a.mem, dut.u_act_b.mem and the
 //             engine write ports) by hierarchical name. If you rename those
 //             signals in accelerator_top.sv, update them here.
 // =============================================================================
@@ -248,14 +248,14 @@ module tb_top;
 
             // activation buffers after a complete job: ACT_A = conv2 out, ACT_B = pool2 out
             for (int i = 0; i < A2_ELEMS; i++)
-                if (dut.act_a[i] !== ga2[i]) begin
+                if (dut.u_act_a.mem[i] !== ga2[i]) begin
                     errors++;
-                    if (errors < 12) $display("    MISMATCH ACT_A[%0d]: got %0d expected %0d (conv2 output)", i, dut.act_a[i], ga2[i]);
+                    if (errors < 12) $display("    MISMATCH ACT_A[%0d]: got %0d expected %0d (conv2 output)", i, dut.u_act_a.mem[i], ga2[i]);
                 end
             for (int i = 0; i < P2_ELEMS; i++)
-                if (dut.act_b[i] !== gp2[i]) begin
+                if (dut.u_act_b.mem[i] !== gp2[i]) begin
                     errors++;
-                    if (errors < 12) $display("    MISMATCH ACT_B[%0d]: got %0d expected %0d (pool2 output)", i, dut.act_b[i], gp2[i]);
+                    if (errors < 12) $display("    MISMATCH ACT_B[%0d]: got %0d expected %0d (pool2 output)", i, dut.u_act_b.mem[i], gp2[i]);
                 end
 
             // cycle counter must equal the number of cycles busy was high

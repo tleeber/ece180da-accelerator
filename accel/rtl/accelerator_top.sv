@@ -95,7 +95,7 @@ module accelerator_top (
     logic [3:0]  f_argmax;
     logic        f_res_we;
 
-    // 3a. WEIGHT LOADER
+    // 3a. WEIGHT LOADER (on-chip copy of WGT and PARAM; engines read the copy)
     logic ldr_flush, ldr_req, ldr_busy;
     layer_e ldr_layer;
     logic [2:0] ldr_ready;
@@ -107,7 +107,7 @@ module accelerator_top (
     // Flush at the end of a good check; request conv1 on entering S_LOADW,
     // conv2 on entering S_CONV1, fc on entering S_CONV2.
     assign ldr_flush = (state == S_CHECK) && job_ok;
-    assign ldr_req = entered && (state == S_LOADW || state == S_CONV1 || state == S_CONV2);
+    assign ldr_req   = entered && (state == S_LOADW || state == S_CONV1 || state == S_CONV2);
     assign ldr_layer = (state == S_LOADW) ? LAYER_CONV1 : (state == S_CONV1) ? LAYER_CONV2 : LAYER_FC;
 
     weight_loader u_ldr (
@@ -168,21 +168,21 @@ fc_engine u_fc (
 );
     
     // 4. INTERNAL MEMORIES
-    logic [7:0] act_a [ACT_A_BYTES];
-    logic [7:0] act_b [ACT_B_BYTES];
     logic [31:0] res [RES_WORDS];
 
+    act_mem #(.DEPTH(ACT_A_BYTES / ACT_WORD_BYTES), .WORD_BYTES(ACT_WORD_BYTES)) u_act_a (
+        .clk_i(clk_i),
+        .raddr_i(act_a_raddr), .rdata_o(act_a_rdata),
+        .waddr_i(act_a_waddr), .wdata_i(act_a_wdata), .we_i(act_a_we), .wbe_i({ACT_WORD_BYTES{1'b1}})
+    );
+
+    act_mem #(.DEPTH(ACT_B_BYTES / ACT_WORD_BYTES), .WORD_BYTES(ACT_WORD_BYTES)) u_act_b (
+        .clk_i(clk_i),
+        .raddr_i(act_b_raddr), .rdata_o(act_b_rdata),
+        .waddr_i(act_b_waddr), .wdata_i(act_b_wdata), .we_i(act_b_we), .wbe_i({ACT_WORD_BYTES{1'b1}})
+    );
+
     // 5. MEMORY PORTS
-    assign act_a_rdata = act_a[act_a_raddr];
-    assign act_b_rdata = act_b[act_b_raddr];
-
-    always_ff @(posedge clk_i) begin
-        if (act_a_we) act_a[act_a_waddr] <= act_a_wdata;
-    end
-
-    always_ff @(posedge clk_i) begin
-        if (act_b_we) act_b[act_b_waddr] <= act_b_wdata;
-    end
 
     always_ff @(posedge clk_i) begin
         if (res_we) res[res_waddr] <= res_wdata;
