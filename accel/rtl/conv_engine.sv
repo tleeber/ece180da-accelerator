@@ -50,16 +50,23 @@ module conv_engine # (
     localparam int OUT_C_BITS = (OUT_C > 1) ? $clog2(OUT_C) : 1;
     localparam int K_BITS = (K > 1) ? $clog2(K) : 1;
     localparam int IN_C_BITS = (IN_C > 1) ? $clog2(IN_C) : 1;
+    localparam int OUTPUT_BITS = $clog2(OUT_W * OUT_W * OUT_C + 1);
 
     logic [OUT_W_BITS-1:0] oy_q;
     logic [OUT_W_BITS-1:0] ox_q;
     logic [OUT_C_BITS-1:0] oc_q;
+    logic [OUT_W_BITS-1:0] wr_oy_q;
+    logic [OUT_W_BITS-1:0] wr_ox_q;
+    logic [OUT_C_BITS-1:0] wr_oc_q;
     logic [K_BITS-1:0] ky_q;
     logic [K_BITS-1:0] kx_q;
     logic [IN_C_BITS-1:0] ic_q;
 
-    logic signed [31:0] bias_q;
+    logic signed [31:0] bias_q [OUT_C];
+    logic [OUT_C_BITS-1:0] bias_idx_q;
     logic [4:0] shift_q;
+
+    logic [OUTPUT_BITS-1:0] pending_q;
 
     logic mac_valid;
     logic mac_first;
@@ -67,7 +74,6 @@ module conv_engine # (
     logic signed [31:0] mac_sum;
     logic mac_sum_valid;
 
-    logic signed [31:0] sum_q;
     logic [7:0] requant_byte;
 
     typedef enum logic [2:0] {  
@@ -75,9 +81,7 @@ module conv_engine # (
         S_LOAD_SHIFT,
         S_LOAD_BIAS,
         S_MAC,
-        S_WAIT_SUM,
-        S_WRITE,
-        S_ADVANCE,
+        S_DRAIN,
         S_DONE
     } state_t;
     state_t state;
@@ -95,8 +99,8 @@ module conv_engine # (
     );
 
     requant_unit req(
-        .sum_i(sum_q),
-        .bias_i(bias_q),
+        .sum_i(mac_sum),
+        .bias_i(bias_q[wr_oc_q]),
         .shift_i(shift_q),
         .byte_o(requant_byte)
     );
@@ -108,13 +112,18 @@ module conv_engine # (
             ox_q <= '0;
             oc_q <= '0;
 
+            wr_oy_q <= '0;
+            wr_ox_q <= '0;
+            wr_oc_q <= '0;
+
             ky_q <= '0;
             kx_q <= '0;
             ic_q <= '0;
 
-            sum_q <= '0;
+            pending_q <= '0;
 
-            bias_q  <= '0;
+            bias_q  <= '{default: '0};
+            bias_idx_q  <= '0;
             shift_q <= '0;
         end
         else begin
@@ -125,13 +134,18 @@ module conv_engine # (
                         ox_q <= '0;
                         oc_q <= '0;
 
+                        wr_oy_q <= '0;
+                        wr_ox_q <= '0;
+                        wr_oc_q <= '0;
+
                         ky_q <= '0;
                         kx_q <= '0;
                         ic_q <= '0;
 
-                        sum_q <= '0;
+                        pending_q <= '0;
 
-                        bias_q  <= '0;
+                        bias_q  <= '{default: '0};
+                        bias_idx_q  <= '0;
                         shift_q <= '0;
 
                         state <= S_LOAD_SHIFT;
@@ -142,11 +156,29 @@ module conv_engine # (
                     state <= S_LOAD_BIAS;
                 end
                 S_LOAD_BIAS: begin
-                    bias_q <= par_rdata_i[31:0];
-                    state <= S_MAC;
+                    bias_q[bias_idx_q] <= par_rdata_i[31:0];
+                    if(bias_idx_q < OUT_C_BITS'(OUT_C - 1)) bias_idx_q <= bias_idx_q + 1'b1;
+                    else state <= S_MAC;
                 end
                 S_MAC: begin
-                    if(mac_last) state <= S_WAIT_SUM;
+                    if(mac_last) begin
+                        ky_q <= '0;
+                        kx_q <= '0;
+                        ic_q <= '0;
+                        if(oc_q == OUT_C_BITS'(OUT_C - 1) && ox_q == OUT_W_BITS'(OUT_W - 1) && oy_q == OUT_W_BITS'(OUT_W - 1)) state <= S_DRAIN;
+                        else if (oc_q < OUT_C_BITS'(OUT_C - 1)) begin
+                            oc_q <= oc_q + 1'b1;
+                        end
+                        else if (ox_q < OUT_W_BITS'(OUT_W - 1)) begin
+                            ox_q <= ox_q + 1'b1;
+                            oc_q <= '0;
+                        end
+                        else if (oy_q < OUT_W_BITS'(OUT_W - 1)) begin
+                            oy_q <= oy_q + 1'b1;
+                            ox_q <= '0;
+                            oc_q <= '0;
+                        end
+                    end
                     else if (IN_C > 1 && int'(ic_q) < IN_C - 1) ic_q <= ic_q + 1'b1;
                     else if (kx_q < K_BITS'(K - 1)) begin
                         kx_q <= kx_q + 1'b1;
@@ -158,54 +190,50 @@ module conv_engine # (
                         ic_q <= '0;
                     end
                 end
-                S_WAIT_SUM: begin
-                    if(mac_sum_valid) begin 
-                        state <= S_WRITE;
-                        sum_q <= mac_sum;
-                    end
-                end
-                S_WRITE: state <= S_ADVANCE;
-                S_ADVANCE: begin
-                    ky_q <= '0;
-                    kx_q <= '0;
-                    ic_q <= '0;
-                    if(oc_q == OUT_C_BITS'(OUT_C - 1) && ox_q == OUT_W_BITS'(OUT_W - 1) && oy_q == OUT_W_BITS'(OUT_W - 1)) state <= S_DONE;
-                    else if (oc_q < OUT_C_BITS'(OUT_C - 1)) begin
-                        oc_q <= oc_q + 1'b1;
-                        state <= S_LOAD_BIAS;
-                    end
-                    else if (ox_q < OUT_W_BITS'(OUT_W - 1)) begin
-                        ox_q <= ox_q + 1'b1;
-                        oc_q <= '0;
-                        state <= S_LOAD_BIAS;
-                    end
-                    else if (oy_q < OUT_W_BITS'(OUT_W - 1)) begin
-                        oy_q <= oy_q + 1'b1;
-                        ox_q <= '0;
-                        oc_q <= '0;
-                        state <= S_LOAD_BIAS;
+                S_DRAIN: begin
+                    if(pending_q == '0) begin 
+                        state <= S_DONE;
                     end
                 end
                 S_DONE: state <= S_IDLE;
                 default: state <= S_IDLE;
             endcase
+
+            if(dst_we_o) begin
+                if (wr_oc_q < OUT_C_BITS'(OUT_C - 1)) begin
+                    wr_oc_q <= wr_oc_q + 1'b1;
+                end
+                else if (wr_ox_q < OUT_W_BITS'(OUT_W - 1)) begin
+                    wr_ox_q <= wr_ox_q + 1'b1;
+                    wr_oc_q <= '0;
+                end
+                else if (wr_oy_q < OUT_W_BITS'(OUT_W - 1)) begin
+                    wr_oy_q <= wr_oy_q + 1'b1;
+                    wr_ox_q <= '0;
+                    wr_oc_q <= '0;
+                end
+            end
+
+            if(mac_last && !dst_we_o) pending_q <= pending_q + 1'b1;
+            else if(!mac_last && dst_we_o) pending_q <= pending_q - 1'b1;
+
         end
     end
 
     assign src_addr_o = 11'(((int'(oy_q) + int'(ky_q)) * IN_W + (int'(ox_q) + int'(kx_q))) * IN_C + int'(ic_q));
     assign wgt_addr_o = 10'(WGT_BASE + ((int'(oc_q) * K + int'(ky_q)) * K + int'(kx_q)) * IN_C + int'(ic_q));
-    assign dst_addr_o = 11'((int'(oy_q) * OUT_W + int'(ox_q)) * OUT_C + int'(oc_q));
+    assign dst_addr_o = 11'((int'(wr_oy_q) * OUT_W + int'(wr_ox_q)) * OUT_C + int'(wr_oc_q));
 
     assign mac_valid = (state == S_MAC);
     assign mac_first = (state == S_MAC) && (ky_q == 0) && (kx_q == 0) && (ic_q == 0);
     assign mac_last = (state == S_MAC) && (ky_q == K_BITS'(K - 1)) && (kx_q == K_BITS'(K - 1)) && (ic_q == IN_C_BITS'(IN_C - 1));
 
-    assign par_addr_o = (state == S_LOAD_SHIFT) ? 5'(SHIFT_WORD) : 5'(BIAS_WORD + int'(oc_q));
+    assign par_addr_o = (state == S_LOAD_SHIFT) ? 5'(SHIFT_WORD) : 5'(BIAS_WORD + int'(bias_idx_q));
 
     assign dst_wdata_o = requant_byte;
-    assign dst_we_o = (state == S_WRITE);
+    assign dst_we_o = mac_sum_valid;
 
-    assign busy_o = (state != S_IDLE) && (state != S_DONE);
+    assign busy_o = (state != S_IDLE);
     assign done_o = (state == S_DONE);
 
 

@@ -57,9 +57,9 @@ module cfg_check;
         $error("accel_cfg_pkg: MEM_READ_LAT must be 0 or 1, got %0d", MEM_READ_LAT);
     end
     if (RED_LEN_CONV1 != 25 || RED_LEN_CONV2 != 75 || RED_LEN_FC != 48) begin : chk_red_len
-        $error("accel_cfg_pkg: reduction lengths changed (%0d, %0d, %0d);
-    end the network is fixed",
-               RED_LEN_CONV1, RED_LEN_CONV2, RED_LEN_FC);
+        $error("accel_cfg_pkg: reduction lengths changed (%0d, %0d, %0d); the network is fixed", 
+        RED_LEN_CONV1, RED_LEN_CONV2, RED_LEN_FC);
+    end
     if (CHUNKS_CONV1 * TAP_PAR < RED_LEN_CONV1 || CHUNKS_CONV2 * TAP_PAR < RED_LEN_CONV2) begin : chk_chunks
         $error("accel_cfg_pkg: chunk count does not cover the reduction");
     end
