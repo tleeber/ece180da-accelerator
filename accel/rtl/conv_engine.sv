@@ -8,11 +8,11 @@
 // Parameters: IN_W, IN_C, OUT_W, OUT_C, K, WGT_BASE, BIAS_WORD, SHIFT_WORD
 //             conv1: 28,1,24,3,5, 0x00, 4, 2     conv2: 12,3,8,3,5, 0x80, 7, 3
 // Key ports:  start_i/done_o (1-cycle pulses), src/wgt/par read ports,
-//             dst_addr_o/dst_wdata_o/dst_we_o write port
+//             dst_addr_o/dst_wdata_o/dst_we_o/dst_be_o write port
 // Depends on: mac_lane, requant_unit
 // Used by:    accelerator_top
 // Tested by:  tb/tb_conv1.sv (vs golden_a1), tb/tb_conv2.sv (vs golden_a2)
-// Status:     v1 done (untested) by Yash
+// Status:     Filter Parallelization Completed (F=1, 3; T=1) by Yash
 // See also:   accel/DESIGN.md sections 5, 6, 8
 // =============================================================================
 
@@ -33,24 +33,28 @@ module conv_engine # (
     output logic busy_o,
 
     output logic [10:0] src_addr_o,
-    input logic [7:0] src_rdata_i,
+    input logic [accel_cfg_pkg::ACT_WORD_BYTES*8-1:0] src_rdata_i,
 
     output logic [9:0] wgt_addr_o,
-    input logic [7:0] wgt_rdata_i,
+    input logic [accel_cfg_pkg::FILT_PAR*accel_cfg_pkg::TAP_PAR*8-1:0] wgt_rdata_i,
 
     output logic [4:0] par_addr_o,
     input logic [31:0] par_rdata_i,
 
     output logic [10:0] dst_addr_o,
-    output logic [7:0] dst_wdata_o,
-    output logic dst_we_o
+    output logic [accel_cfg_pkg::ACT_WORD_BYTES*8-1:0] dst_wdata_o,
+    output logic dst_we_o,
+    output logic [accel_cfg_pkg::ACT_WORD_BYTES-1:0] dst_be_o
 );
+
+    import accel_cfg_pkg::*;
 
     localparam int OUT_W_BITS = (OUT_W > 1) ? $clog2(OUT_W) : 1;
     localparam int OUT_C_BITS = (OUT_C > 1) ? $clog2(OUT_C) : 1;
     localparam int K_BITS = (K > 1) ? $clog2(K) : 1;
     localparam int IN_C_BITS = (IN_C > 1) ? $clog2(IN_C) : 1;
     localparam int OUTPUT_BITS = $clog2(OUT_W * OUT_W * OUT_C + 1);
+    localparam int LAST_FILTER = OUT_C - FILT_PAR;
 
     logic [OUT_W_BITS-1:0] oy_q;
     logic [OUT_W_BITS-1:0] ox_q;
@@ -66,15 +70,16 @@ module conv_engine # (
     logic [OUT_C_BITS-1:0] bias_idx_q;
     logic [4:0] shift_q;
 
-    logic [OUTPUT_BITS-1:0] pending_q;
+    logic [OUTPUT_BITS-1:0] pending_q; //refers to pending output groups (of size FILT_PAR), not individual pending outputs
 
     logic mac_valid;
     logic mac_first;
     logic mac_last;
-    logic signed [31:0] mac_sum;
-    logic mac_sum_valid;
+    logic [7:0] mac_pixel;
+    logic signed [31:0] mac_sum [FILT_PAR];
+    logic [FILT_PAR-1:0] mac_sum_valid;
 
-    logic [7:0] requant_byte;
+    logic [7:0] requant_byte [FILT_PAR];
 
     typedef enum logic [2:0] {  
         S_IDLE,
@@ -86,24 +91,31 @@ module conv_engine # (
     } state_t;
     state_t state;
 
-    mac_lane mac (
-        .clk_i(clk_i),
-        .rst_ni(rst_ni),
-        .valid_i(mac_valid),
-        .first_i(mac_first),
-        .last_i(mac_last),
-        .pix_i(src_rdata_i),
-        .wgt_i(wgt_rdata_i),
-        .acc_o(mac_sum),
-        .sum_valid_o(mac_sum_valid)
-    );
+    generate
+        for(genvar i = 0; i < FILT_PAR; i++) begin : gen_modules
 
-    requant_unit req(
-        .sum_i(mac_sum),
-        .bias_i(bias_q[wr_oc_q]),
-        .shift_i(shift_q),
-        .byte_o(requant_byte)
-    );
+            mac_lane mac (
+                .clk_i(clk_i),
+                .rst_ni(rst_ni),
+                .valid_i(mac_valid),
+                .first_i(mac_first),
+                .last_i(mac_last),
+                .pix_i(mac_pixel),
+                .wgt_i(wgt_rdata_i[i*8 +: 8]),
+                .acc_o(mac_sum[i]),
+                .sum_valid_o(mac_sum_valid[i])
+            );
+
+            requant_unit req(
+                .sum_i(mac_sum[i]),
+                .bias_i(bias_q[int'(wr_oc_q) + i]),
+                .shift_i(shift_q),
+                .byte_o(requant_byte[i])
+            );
+        end
+    endgenerate
+
+    
 
     always_ff @(posedge clk_i or negedge rst_ni) begin
         if(!rst_ni) begin
@@ -165,9 +177,9 @@ module conv_engine # (
                         ky_q <= '0;
                         kx_q <= '0;
                         ic_q <= '0;
-                        if(oc_q == OUT_C_BITS'(OUT_C - 1) && ox_q == OUT_W_BITS'(OUT_W - 1) && oy_q == OUT_W_BITS'(OUT_W - 1)) state <= S_DRAIN;
-                        else if (oc_q < OUT_C_BITS'(OUT_C - 1)) begin
-                            oc_q <= oc_q + 1'b1;
+                        if(oc_q == OUT_C_BITS'(LAST_FILTER) && ox_q == OUT_W_BITS'(OUT_W - 1) && oy_q == OUT_W_BITS'(OUT_W - 1)) state <= S_DRAIN;
+                        else if (LAST_FILTER > 0 && int'(oc_q) < LAST_FILTER) begin
+                            oc_q <= oc_q + OUT_C_BITS'(FILT_PAR);
                         end
                         else if (ox_q < OUT_W_BITS'(OUT_W - 1)) begin
                             ox_q <= ox_q + 1'b1;
@@ -200,8 +212,8 @@ module conv_engine # (
             endcase
 
             if(dst_we_o) begin
-                if (wr_oc_q < OUT_C_BITS'(OUT_C - 1)) begin
-                    wr_oc_q <= wr_oc_q + 1'b1;
+                if (LAST_FILTER > 0 && int'(wr_oc_q) < LAST_FILTER) begin
+                    wr_oc_q <= wr_oc_q + OUT_C_BITS'(FILT_PAR);
                 end
                 else if (wr_ox_q < OUT_W_BITS'(OUT_W - 1)) begin
                     wr_ox_q <= wr_ox_q + 1'b1;
@@ -214,24 +226,48 @@ module conv_engine # (
                 end
             end
 
-            if(mac_last && !dst_we_o) pending_q <= pending_q + 1'b1;
+            if(mac_last && !dst_we_o) pending_q <= pending_q + 1'b1; 
             else if(!mac_last && dst_we_o) pending_q <= pending_q - 1'b1;
 
         end
     end
 
-    assign src_addr_o = 11'(((int'(oy_q) + int'(ky_q)) * IN_W + (int'(ox_q) + int'(kx_q))) * IN_C + int'(ic_q));
+    assign src_addr_o = (ACT_WORD_BYTES == 1) ?
+    11'(((int'(oy_q) + int'(ky_q)) * IN_W + (int'(ox_q) + int'(kx_q))) * IN_C + int'(ic_q))
+    : 11'(((int'(oy_q) + int'(ky_q)) * IN_W + (int'(ox_q) + int'(kx_q))));
+
     assign wgt_addr_o = 10'(WGT_BASE + ((int'(oc_q) * K + int'(ky_q)) * K + int'(kx_q)) * IN_C + int'(ic_q));
-    assign dst_addr_o = 11'((int'(wr_oy_q) * OUT_W + int'(wr_ox_q)) * OUT_C + int'(wr_oc_q));
+    
+    assign dst_addr_o = (ACT_WORD_BYTES == 1) ? 
+    11'((int'(wr_oy_q) * OUT_W + int'(wr_ox_q)) * OUT_C + int'(wr_oc_q)) 
+    : 11'((int'(wr_oy_q) * OUT_W + int'(wr_ox_q)));
 
     assign mac_valid = (state == S_MAC);
     assign mac_first = (state == S_MAC) && (ky_q == 0) && (kx_q == 0) && (ic_q == 0);
     assign mac_last = (state == S_MAC) && (ky_q == K_BITS'(K - 1)) && (kx_q == K_BITS'(K - 1)) && (ic_q == IN_C_BITS'(IN_C - 1));
 
+    assign mac_pixel = (ACT_WORD_BYTES == 1) ?
+    src_rdata_i[7:0]
+    : src_rdata_i[int'(ic_q)*8 +: 8];
+
     assign par_addr_o = (state == S_LOAD_SHIFT) ? 5'(SHIFT_WORD) : 5'(BIAS_WORD + int'(bias_idx_q));
 
-    assign dst_wdata_o = requant_byte;
-    assign dst_we_o = mac_sum_valid;
+    always_comb begin
+        dst_wdata_o = '0;
+        dst_be_o = '0;
+
+        for(int i = 0; i < FILT_PAR; i++) begin
+            if(ACT_WORD_BYTES == 3) begin 
+                dst_wdata_o[(int'(wr_oc_q) + i)*8 +: 8] = requant_byte[i];
+                dst_be_o[int'(wr_oc_q) + i] = 1'b1;
+            end
+            else begin 
+                dst_wdata_o[7:0] = requant_byte[i];
+                dst_be_o[0] = 1'b1;
+            end
+        end
+    end
+    assign dst_we_o = &mac_sum_valid;
 
     assign busy_o = (state != S_IDLE);
     assign done_o = (state == S_DONE);
