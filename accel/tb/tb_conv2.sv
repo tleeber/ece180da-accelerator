@@ -9,8 +9,8 @@
 //             golden_a2.hex (192). Also checks: each output written exactly
 //             once, source reads stay inside the 432-byte array, weight reads
 //             stay inside conv2's 225 weights, parameter reads are only shift2
-//             and the three conv2 biases, done_o is a 1-cycle pulse, busy_o is
-//             low after done, and a reset mid-run leaves the engine idle.
+//             and the three conv2 biases, done_o is a 1-cycle pulse, busy_o stays
+//             high through the done_o cycle and is low after it, and a reset mid-run leaves the engine idle.
 // Run:        sh accel/run.sh tb_conv2
 // Prints:     ok/FAIL per vector with (oy, ox, oc), got, expected; then
 //             CONV2 PASS / CONV2 FAIL
@@ -18,6 +18,9 @@
 // =============================================================================
 module tb_conv2;
     import accelerator_cnn_pkg::*;
+    localparam int WB = accel_cfg_pkg::ACT_WORD_BYTES;   // bytes per activation word
+    localparam int F  = accel_cfg_pkg::FILT_PAR;         // filters computed in parallel
+    localparam int R  = 75;                              // conv2 filter stride (taps per filter)
 
     logic clk = 0;
     always #5 clk = ~clk;
@@ -36,10 +39,18 @@ module tb_conv2;
     logic [10:0] src_addr, dst_addr;
     logic [9:0]  wgt_addr;
     logic [4:0]  par_addr;
-    logic [7:0]  src_rdata, dst_wdata;
+    logic [WB*8-1:0] src_rdata, dst_wdata;
+    logic [WB-1:0]   dst_be;
+    logic [F*8-1:0]  wgt_rdata;
     logic        dst_we;
 
-    assign src_rdata = (int'(src_addr) < P1_ELEMS) ? src_mem[src_addr] : 8'hEE;
+    // source word = WB consecutive bytes of pool1's output (pixel index at WB=3)
+    always_comb for (int b = 0; b < WB; b++)
+        src_rdata[b*8 +: 8] = (int'(src_addr) * WB + b < P1_ELEMS) ? src_mem[int'(src_addr) * WB + b] : 8'hEE;
+    // F=3 weight response: lane i = WGT[addr + i*R] (plan Section 11.8)
+    always_comb for (int i = 0; i < F; i++)
+        wgt_rdata[i*8 +: 8] = (int'(wgt_addr) + i*R < WGT_CONV2_BASE + C2_W_COUNT)
+                              ? xmem.wgt[int'(wgt_addr) + i*R] : 8'h00;
     assign xmem_if.img_addr = '0;               // image memory is not used by conv2
     assign xmem_if.wgt_addr = wgt_addr;
     assign xmem_if.par_addr = par_addr;
@@ -50,9 +61,9 @@ module tb_conv2;
         .start_i(start),
         .busy_o(busy), .done_o(done),
         .src_addr_o(src_addr), .src_rdata_i(src_rdata),
-        .wgt_addr_o(wgt_addr), .wgt_rdata_i(xmem_if.wgt_rdata),
+        .wgt_addr_o(wgt_addr), .wgt_rdata_i(wgt_rdata),
         .par_addr_o(par_addr), .par_rdata_i(xmem_if.par_rdata),
-        .dst_addr_o(dst_addr), .dst_wdata_o(dst_wdata), .dst_we_o(dst_we)
+        .dst_addr_o(dst_addr), .dst_wdata_o(dst_wdata), .dst_be_o(dst_be), .dst_we_o(dst_we)
     );
 
     // ----- monitors ------------------------------------------------------------
@@ -60,29 +71,31 @@ module tb_conv2;
     logic       written [0:A2_ELEMS-1];
     logic [7:0] golden  [0:A2_ELEMS-1];
     logic       armed = 1'b0;
-    int         write_count, oor_writes, dup_writes, bad_ranges, wide_done, both_flags;
+    int         write_count, oor_writes, dup_writes, bad_ranges, wide_done, done_no_busy;
     logic       prev_done = 1'b0;
 
     always @(posedge clk) begin
         if (armed) begin
             if (busy) begin
-                if (int'(src_addr) >= P1_ELEMS) bad_ranges++;
+                if (int'(src_addr) * WB >= P1_ELEMS) bad_ranges++;
                 if (int'(wgt_addr) < WGT_CONV2_BASE ||
                     int'(wgt_addr) >= WGT_CONV2_BASE + C2_W_COUNT) bad_ranges++;
                 if (!(int'(par_addr) == PAR_SHIFT2 ||
                       (int'(par_addr) >= PAR_CONV2_B && int'(par_addr) < PAR_CONV2_B + C2_OC))) bad_ranges++;
             end
             if (dst_we) begin
-                write_count++;
-                if (int'(dst_addr) >= A2_ELEMS) oor_writes++;
-                else begin
-                    if (written[dst_addr]) dup_writes++;
-                    dst_mem[dst_addr] = dst_wdata;
-                    written[dst_addr] = 1'b1;
+                for (int b = 0; b < WB; b++) if (dst_be[b]) begin
+                    write_count++;
+                    if (int'(dst_addr) * WB + b >= A2_ELEMS) oor_writes++;
+                    else begin
+                        if (written[int'(dst_addr) * WB + b]) dup_writes++;
+                        dst_mem[int'(dst_addr) * WB + b] = dst_wdata[b*8 +: 8];
+                        written[int'(dst_addr) * WB + b] = 1'b1;
+                    end
                 end
             end
             if (done && prev_done) wide_done++;
-            if (done && busy)      both_flags++;
+            if (done && !busy)     done_no_busy++;
             prev_done = done;
         end
     end
@@ -91,7 +104,7 @@ module tb_conv2;
         begin
             for (int i = 0; i < A2_ELEMS; i++) begin dst_mem[i] = 8'h00; written[i] = 1'b0; end
             write_count = 0; oor_writes = 0; dup_writes = 0; bad_ranges = 0;
-            wide_done = 0; both_flags = 0; prev_done = 1'b0;
+            wide_done = 0; done_no_busy = 0; prev_done = 1'b0;
         end
     endtask
 
@@ -131,7 +144,7 @@ module tb_conv2;
             if (dup_writes != 0) begin $display("    FAIL %s: %0d outputs written twice", dir, dup_writes);          errors++; end
             if (bad_ranges != 0) begin $display("    FAIL %s: %0d out-of-range source/weight/param reads", dir, bad_ranges); errors++; end
             if (wide_done  != 0) begin $display("    FAIL %s: done_o was high for more than 1 cycle", dir);   errors++; end
-            if (both_flags != 0) begin $display("    FAIL %s: done_o and busy_o high together", dir);         errors++; end
+            if (done_no_busy != 0) begin $display("    FAIL %s: busy_o low while done_o is high (must stay high through done)", dir);         errors++; end
             if (busy)            begin $display("    FAIL %s: busy_o still high after done", dir);           errors++; end
 
             for (int i = 0; i < A2_ELEMS; i++) begin

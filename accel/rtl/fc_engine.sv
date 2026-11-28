@@ -186,7 +186,7 @@ assign argmax_o = max_index_q;
 // Status outputs
 assign done_o = (state_q == S_DONE);
 
-assign busy_o = (state_q != S_IDLE) &&
-                (state_q != S_DONE);
+// busy_o stays high through the cycle of done_o (plan Section 11.4)
+assign busy_o = (state_q != S_IDLE);
 
 endmodule

@@ -18,8 +18,8 @@
 //             4. Same job twice; a bad job (error) clears MAGIC; recovery job.
 //             5. dbg_cycles_o equals the number of cycles dbg_busy_o was high.
 //             6. The top's debug counters (dut.cnt_*) add up to dbg_cycles_o, and each
-//                engine stage equals that engine's busy_o cycles plus 2 (the start-pulse
-//                cycle and the done cycle, when busy_o is low). Prints them per vector.
+//                engine stage equals that engine's busy_o cycles plus 1 (the start-pulse
+//                cycle; busy_o stays high through the done cycle). Prints them per vector.
 // Run:        sh accel/run.sh tb_top
 // Prints:     ok/FAIL per case with cycles, then ACCEL PASS / ACCEL FAIL
 // Status:     DONE (harness)
@@ -30,14 +30,16 @@
 
 // Watches one engine's write port and compares it with a golden file.
 module layer_probe #(
-    parameter int    N    = 1728,
+    parameter int    N    = 1728,                      // golden size in BYTES
+    parameter int    WB   = 1,                         // bytes per activation word (ACT_WORD_BYTES)
     parameter string FILE = "golden_a1.hex",
     parameter string NAME = "conv1"
 ) (
-    input logic        clk,
-    input logic        we,
-    input logic [10:0] addr,
-    input logic [7:0]  wdata
+    input logic          clk,
+    input logic          we,
+    input logic [10:0]   addr,                         // word index
+    input logic [WB*8-1:0] wdata,
+    input logic [WB-1:0]   be
 );
     logic [7:0] cap    [0:N-1];
     logic       wr     [0:N-1];
@@ -46,12 +48,16 @@ module layer_probe #(
 
     always @(posedge clk) begin
         if (we) begin
-            count++;
-            if (int'(addr) >= N) oor++;
-            else begin
-                if (wr[addr]) dup++;
-                cap[addr] = wdata;
-                wr[addr]  = 1'b1;
+            for (int b = 0; b < WB; b++) begin
+                if (be[b]) begin
+                    count++;                            // counts bytes written
+                    if (int'(addr) * WB + b >= N) oor++;
+                    else begin
+                        if (wr[int'(addr) * WB + b]) dup++;
+                        cap[int'(addr) * WB + b] = wdata[b*8 +: 8];
+                        wr[int'(addr) * WB + b]  = 1'b1;
+                    end
+                end
             end
         end
     end
@@ -109,10 +115,20 @@ module tb_top;
     );
 
     // ----- per-layer probes on the engines' write ports -------------------------
-    layer_probe #(.N(A1_ELEMS), .FILE("golden_a1.hex"), .NAME("conv1")) pr_c1 (.clk(clk), .we(dut.c1_dst_we), .addr(dut.c1_dst_addr), .wdata(dut.c1_dst_wdata));
-    layer_probe #(.N(P1_ELEMS), .FILE("golden_p1.hex"), .NAME("pool1")) pr_p1 (.clk(clk), .we(dut.p1_dst_we), .addr(dut.p1_dst_addr), .wdata(dut.p1_dst_wdata));
-    layer_probe #(.N(A2_ELEMS), .FILE("golden_a2.hex"), .NAME("conv2")) pr_c2 (.clk(clk), .we(dut.c2_dst_we), .addr(dut.c2_dst_addr), .wdata(dut.c2_dst_wdata));
-    layer_probe #(.N(P2_ELEMS), .FILE("golden_p2.hex"), .NAME("pool2")) pr_p2 (.clk(clk), .we(dut.p2_dst_we), .addr(dut.p2_dst_addr), .wdata(dut.p2_dst_wdata));
+    localparam int WB = accel_cfg_pkg::ACT_WORD_BYTES;
+    // conv engines drive byte enables; pool engines always write a whole word
+    layer_probe #(.N(A1_ELEMS), .WB(WB), .FILE("golden_a1.hex"), .NAME("conv1")) pr_c1 (.clk(clk), .we(dut.c1_dst_we), .addr(dut.c1_dst_addr), .wdata(dut.c1_dst_wdata), .be(dut.c1_dst_be));
+    layer_probe #(.N(P1_ELEMS), .WB(WB), .FILE("golden_p1.hex"), .NAME("pool1")) pr_p1 (.clk(clk), .we(dut.p1_dst_we), .addr(dut.p1_dst_addr), .wdata(dut.p1_dst_wdata), .be({WB{1'b1}}));
+    layer_probe #(.N(A2_ELEMS), .WB(WB), .FILE("golden_a2.hex"), .NAME("conv2")) pr_c2 (.clk(clk), .we(dut.c2_dst_we), .addr(dut.c2_dst_addr), .wdata(dut.c2_dst_wdata), .be(dut.c2_dst_be));
+    layer_probe #(.N(P2_ELEMS), .WB(WB), .FILE("golden_p2.hex"), .NAME("pool2")) pr_p2 (.clk(clk), .we(dut.p2_dst_we), .addr(dut.p2_dst_addr), .wdata(dut.p2_dst_wdata), .be({WB{1'b1}}));
+
+    // byte i of an activation memory, whatever the word width
+    function automatic logic [7:0] act_a_byte(input int i);
+        return dut.u_act_a.mem[i / WB][(i % WB) * 8 +: 8];
+    endfunction
+    function automatic logic [7:0] act_b_byte(input int i);
+        return dut.u_act_b.mem[i / WB][(i % WB) * 8 +: 8];
+    endfunction
 
     // ----- busy-cycle counter (to compare with dbg_cycles_o) ----------------------
     int busy_cnt = 0;
@@ -207,11 +223,11 @@ module tb_top;
         end
     endtask
 
-    // One engine stage: its state counter must equal the engine's busy_o cycles + 2.
+    // One engine stage: its state counter must equal the engine's busy_o cycles + 1 (busy_o stays high through the done_o cycle; the stage counter also counts the start cycle).
     // Returns 1 on a mismatch (and prints which stage), else 0.
     function automatic int stage_err(input string name, input logic [31:0] cnt, input int eb);
-        if (int'(cnt) != eb + 2) begin
-            $display("    MISMATCH cnt_%s = %0d but %s busy_o was high %0d cycles (+2 expected)", name, cnt, name, eb);
+        if (int'(cnt) != eb + 1) begin
+            $display("    MISMATCH cnt_%s = %0d but %s busy_o was high %0d cycles (+1 expected)", name, cnt, name, eb);
             return 1;
         end
         return 0;
@@ -248,14 +264,14 @@ module tb_top;
 
             // activation buffers after a complete job: ACT_A = conv2 out, ACT_B = pool2 out
             for (int i = 0; i < A2_ELEMS; i++)
-                if (dut.u_act_a.mem[i] !== ga2[i]) begin
+                if (act_a_byte(i) !== ga2[i]) begin
                     errors++;
-                    if (errors < 12) $display("    MISMATCH ACT_A[%0d]: got %0d expected %0d (conv2 output)", i, dut.u_act_a.mem[i], ga2[i]);
+                    if (errors < 12) $display("    MISMATCH ACT_A[%0d]: got %0d expected %0d (conv2 output)", i, act_a_byte(i), ga2[i]);
                 end
             for (int i = 0; i < P2_ELEMS; i++)
-                if (dut.u_act_b.mem[i] !== gp2[i]) begin
+                if (act_b_byte(i) !== gp2[i]) begin
                     errors++;
-                    if (errors < 12) $display("    MISMATCH ACT_B[%0d]: got %0d expected %0d (pool2 output)", i, dut.u_act_b.mem[i], gp2[i]);
+                    if (errors < 12) $display("    MISMATCH ACT_B[%0d]: got %0d expected %0d (pool2 output)", i, act_b_byte(i), gp2[i]);
                 end
 
             // cycle counter must equal the number of cycles busy was high

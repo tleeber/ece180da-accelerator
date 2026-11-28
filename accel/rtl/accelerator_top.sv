@@ -43,12 +43,21 @@ module accelerator_top (
     logic [3:0] digit_q;
 
     // LOCAL MEMORY DECLARATIONS
-    logic [ACT_A_ADDR_W-1:0] act_a_raddr, act_a_waddr;
-    logic [7:0] act_a_wdata, act_a_rdata;
+    // Activation memories hold ACT_WORD_BYTES-byte words (1 = byte-wide, 3 = one pixel, all channels).
+    localparam int WB      = ACT_WORD_BYTES;
+    localparam int ACT_A_DEPTH = ACT_A_BYTES / WB;
+    localparam int ACT_B_DEPTH = ACT_B_BYTES / WB;
+    localparam int ACT_A_AW = $clog2(ACT_A_DEPTH);
+    localparam int ACT_B_AW = $clog2(ACT_B_DEPTH);
+
+    logic [ACT_A_AW-1:0] act_a_raddr, act_a_waddr;
+    logic [WB*8-1:0] act_a_wdata, act_a_rdata;
+    logic [WB-1:0] act_a_wbe;
     logic act_a_we;
 
-    logic [ACT_B_ADDR_W-1:0] act_b_raddr, act_b_waddr;
-    logic [7:0] act_b_wdata, act_b_rdata;
+    logic [ACT_B_AW-1:0] act_b_raddr, act_b_waddr;
+    logic [WB*8-1:0] act_b_wdata, act_b_rdata;
+    logic [WB-1:0] act_b_wbe;
     logic act_b_we;
 
     logic [RES_ADDR_W-1:0] res_waddr;
@@ -70,24 +79,27 @@ module accelerator_top (
     logic [10:0] c1_src_addr, c1_dst_addr;
     logic [9:0]  c1_wgt_addr;
     logic [4:0]  c1_par_addr;
-    logic [7:0]  c1_dst_wdata;
+    logic [WB*8-1:0] c1_dst_wdata;
+    logic [WB-1:0]   c1_dst_be;
     logic        c1_dst_we;
 
     logic [10:0] p1_src_addr, p1_dst_addr;
-    logic [7:0]  p1_dst_wdata;
+    logic [WB*8-1:0] p1_dst_wdata;
     logic        p1_dst_we;
 
     logic [10:0] c2_src_addr, c2_dst_addr;
     logic [9:0]  c2_wgt_addr;
     logic [4:0]  c2_par_addr;
-    logic [7:0]  c2_dst_wdata;
+    logic [WB*8-1:0] c2_dst_wdata;
+    logic [WB-1:0]   c2_dst_be;
     logic        c2_dst_we;
 
     logic [10:0] p2_src_addr, p2_dst_addr;
-    logic [7:0]  p2_dst_wdata;
+    logic [WB*8-1:0] p2_dst_wdata;
     logic        p2_dst_we;
 
     logic [10:0] f_src_addr;
+    logic [7:0]  f_src_rdata;     // one byte of an ACT_B word (fc_engine is still byte-wide)
     logic [9:0]  f_wgt_addr;
     logic [4:0]  f_par_addr;
     logic [3:0]  f_res_addr;
@@ -100,7 +112,7 @@ module accelerator_top (
     layer_e ldr_layer;
     logic [2:0] ldr_ready;
     logic [WGT_ADDR_W-1:0] ldr_wgt_addr;
-    logic [7:0] ldr_wgt_rdata;
+    logic [FILT_PAR*TAP_PAR*8-1:0] ldr_wgt_rdata;
     logic [PARAM_ADDR_W-1:0] ldr_par_addr;
     logic [31:0] ldr_par_rdata;
 
@@ -125,10 +137,10 @@ conv_engine #(
     .WGT_BASE(WGT_CONV1_BASE), .BIAS_WORD(PAR_CONV1_B), .SHIFT_WORD(PAR_SHIFT1)
 ) u_conv1 (
     .clk_i(clk_i), .rst_ni(rst_ni), .start_i(conv1_start), .done_o(conv1_done), .busy_o(),
-    .src_addr_o(c1_src_addr), .src_rdata_i(xmem.img_rdata),
+    .src_addr_o(c1_src_addr), .src_rdata_i({{(WB*8-8){1'b0}}, xmem.img_rdata}),   // IMG is one byte; zero-extend
     .wgt_addr_o(c1_wgt_addr), .wgt_rdata_i(ldr_wgt_rdata),
     .par_addr_o(c1_par_addr), .par_rdata_i(ldr_par_rdata),
-    .dst_addr_o(c1_dst_addr), .dst_wdata_o(c1_dst_wdata), .dst_we_o(c1_dst_we)
+    .dst_addr_o(c1_dst_addr), .dst_wdata_o(c1_dst_wdata), .dst_we_o(c1_dst_we), .dst_be_o(c1_dst_be)
 );
 
 pool_engine #(
@@ -147,7 +159,7 @@ conv_engine #(
     .src_addr_o(c2_src_addr), .src_rdata_i(act_b_rdata),
     .wgt_addr_o(c2_wgt_addr), .wgt_rdata_i(ldr_wgt_rdata),
     .par_addr_o(c2_par_addr), .par_rdata_i(ldr_par_rdata),
-    .dst_addr_o(c2_dst_addr), .dst_wdata_o(c2_dst_wdata), .dst_we_o(c2_dst_we)
+    .dst_addr_o(c2_dst_addr), .dst_wdata_o(c2_dst_wdata), .dst_we_o(c2_dst_we), .dst_be_o(c2_dst_be)
 );
 
 pool_engine #(
@@ -160,8 +172,8 @@ pool_engine #(
 
 fc_engine u_fc (
     .clk_i(clk_i), .rst_ni(rst_ni), .start_i(fc_start), .done_o(fc_done), .busy_o(),
-    .src_addr_o(f_src_addr), .src_rdata_i(act_b_rdata),
-    .wgt_addr_o(f_wgt_addr), .wgt_rdata_i(ldr_wgt_rdata),
+    .src_addr_o(f_src_addr), .src_rdata_i(f_src_rdata),
+    .wgt_addr_o(f_wgt_addr), .wgt_rdata_i(ldr_wgt_rdata[7:0]),
     .par_addr_o(f_par_addr), .par_rdata_i(ldr_par_rdata),
     .res_addr_o(f_res_addr), .res_wdata_o(f_res_wdata), .res_we_o(f_res_we),
     .argmax_o(f_argmax)
@@ -173,16 +185,18 @@ fc_engine u_fc (
     act_mem #(.DEPTH(ACT_A_BYTES / ACT_WORD_BYTES), .WORD_BYTES(ACT_WORD_BYTES)) u_act_a (
         .clk_i(clk_i),
         .raddr_i(act_a_raddr), .rdata_o(act_a_rdata),
-        .waddr_i(act_a_waddr), .wdata_i(act_a_wdata), .we_i(act_a_we), .wbe_i({ACT_WORD_BYTES{1'b1}})
+        .waddr_i(act_a_waddr), .wdata_i(act_a_wdata), .we_i(act_a_we), .wbe_i(act_a_wbe)
     );
 
     act_mem #(.DEPTH(ACT_B_BYTES / ACT_WORD_BYTES), .WORD_BYTES(ACT_WORD_BYTES)) u_act_b (
         .clk_i(clk_i),
         .raddr_i(act_b_raddr), .rdata_o(act_b_rdata),
-        .waddr_i(act_b_waddr), .wdata_i(act_b_wdata), .we_i(act_b_we), .wbe_i({ACT_WORD_BYTES{1'b1}})
+        .waddr_i(act_b_waddr), .wdata_i(act_b_wdata), .we_i(act_b_we), .wbe_i(act_b_wbe)
     );
 
     // 5. MEMORY PORTS
+    // fc_engine reads one byte at a time: byte address a is word a / WB, lane a % WB
+    assign f_src_rdata = act_b_rdata[(int'(f_src_addr) % WB) * 8 +: 8];
 
     always_ff @(posedge clk_i) begin
         if (res_we) res[res_waddr] <= res_wdata;
@@ -192,8 +206,8 @@ fc_engine u_fc (
     always_comb begin
         // defaults: everything idle
         xmem.img_addr = '0;  ldr_wgt_addr = '0;  ldr_par_addr = '0;
-        act_a_raddr = '0;  act_a_waddr = '0;  act_a_wdata = '0;  act_a_we = 1'b0;
-        act_b_raddr = '0;  act_b_waddr = '0;  act_b_wdata = '0;  act_b_we = 1'b0;
+        act_a_raddr = '0;  act_a_waddr = '0;  act_a_wdata = '0;  act_a_we = 1'b0;  act_a_wbe = '1;
+        act_b_raddr = '0;  act_b_waddr = '0;  act_b_wdata = '0;  act_b_we = 1'b0;  act_b_wbe = '1;
         res_waddr = '0;    res_wdata = '0;    res_we = 1'b0;
 
         case (state)
@@ -211,32 +225,34 @@ fc_engine u_fc (
                 xmem.img_addr = c1_src_addr + loc_q[10:0];
                 ldr_wgt_addr = c1_wgt_addr;
                 ldr_par_addr = c1_par_addr;
-                act_a_waddr = c1_dst_addr;
+                act_a_waddr = c1_dst_addr[ACT_A_AW-1:0];
                 act_a_wdata = c1_dst_wdata;
                 act_a_we = c1_dst_we;
+                act_a_wbe = c1_dst_be;
             end
             S_POOL1: begin
-                act_a_raddr = p1_src_addr;
-                act_b_waddr = p1_dst_addr[ACT_B_ADDR_W-1:0];
+                act_a_raddr = p1_src_addr[ACT_A_AW-1:0];
+                act_b_waddr = p1_dst_addr[ACT_B_AW-1:0];
                 act_b_wdata = p1_dst_wdata;
                 act_b_we = p1_dst_we;
             end
             S_CONV2: begin
-                act_b_raddr = c2_src_addr[ACT_B_ADDR_W-1:0];
+                act_b_raddr = c2_src_addr[ACT_B_AW-1:0];
                 ldr_wgt_addr = c2_wgt_addr;
                 ldr_par_addr = c2_par_addr;
-                act_a_waddr = c2_dst_addr;
+                act_a_waddr = c2_dst_addr[ACT_A_AW-1:0];
                 act_a_wdata = c2_dst_wdata;
                 act_a_we = c2_dst_we;
+                act_a_wbe = c2_dst_be;
             end
             S_POOL2: begin
-                act_a_raddr = p2_src_addr;
-                act_b_waddr = p2_dst_addr[ACT_B_ADDR_W-1:0];
+                act_a_raddr = p2_src_addr[ACT_A_AW-1:0];
+                act_b_waddr = p2_dst_addr[ACT_B_AW-1:0];
                 act_b_wdata = p2_dst_wdata;
                 act_b_we = p2_dst_we;
             end
             S_FC: begin
-                act_b_raddr = f_src_addr[ACT_B_ADDR_W-1:0];
+                act_b_raddr = ACT_B_AW'(int'(f_src_addr) / WB);
                 ldr_wgt_addr = f_wgt_addr;
                 ldr_par_addr = f_par_addr;
                 res_waddr = f_res_addr;

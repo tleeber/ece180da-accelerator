@@ -12,7 +12,7 @@
 // Depends on: accel_cfg_pkg, accelerator_pkg (via accelerator_cnn_pkg)
 // Used by:    accelerator_top
 // Tested by:  tb/tb_top.sv, tb/tb_loader.sv (if present)
-// Status:     v1. Assumes same-cycle reads (MEM_READ_LAT = 0)
+// Status:     v2. FILT_PAR 1 or 3, TAP_PAR 1, same-cycle reads (MEM_READ_LAT = 0)
 // See also:   Accelerator Optimization Plan, Sections 5.8 and 11.8
 // =============================================================================
 module weight_loader
@@ -31,7 +31,7 @@ module weight_loader
 
     // mirror read ports (served from local storage)
     input  logic [WGT_ADDR_W-1:0]   wgt_addr_i,
-    output logic [7:0]              wgt_rdata_o,
+    output logic [FILT_PAR*TAP_PAR*8-1:0] wgt_rdata_o,
     input  logic [PARAM_ADDR_W-1:0] par_addr_i,
     output logic [31:0]             par_rdata_o,
 
@@ -42,8 +42,8 @@ module weight_loader
     input  logic [31:0]             ext_par_rdata_i
 );
 
-    if (MEM_READ_LAT != 0 || FILT_PAR != 1 || TAP_PAR != 1) begin : chk_loader_cfg
-        $error("weight_loader: v1 supports MEM_READ_LAT=0, FILT_PAR=1, TAP_PAR=1 only");
+    if (MEM_READ_LAT != 0 || !(FILT_PAR == 1 || FILT_PAR == 3) || TAP_PAR != 1) begin : chk_loader_cfg
+        $error("weight_loader: supports MEM_READ_LAT=0, FILT_PAR=1 or 3, TAP_PAR=1 only");
     end
 
     // WGT occupies 0 .. WGT_FC_BASE + FC_W_COUNT - 1; PARAM words 0 .. 19
@@ -139,7 +139,34 @@ module weight_loader
     assign ldr_busy_o = loading_q;
 
     // ---- mirror read ports (combinational, like the course memory) ----
-    assign wgt_rdata_o = (int'(wgt_addr_i) < WGT_USED)   ? wgt_store[wgt_addr_i] : 8'h00;
+    // Response format (plan Section 11.8, byte-anchor convention): the request address A is the
+    // byte address of filter 0's tap. Lane i (byte i of the response) is the same tap of filter i,
+    // which sits i * R bytes further on (R = reduction length of the layer). FC and any address
+    // outside the conv weight ranges return just the addressed byte in lane 0. Lanes that would
+    // leave the layer's range return 0. The decode uses the address, not cur_layer_q, so a load of
+    // one layer never changes what is read from another.
+    localparam int CONV1_END = int'(WGT_CONV1_BASE) + int'(C1_W_COUNT);
+    localparam int CONV2_END = int'(WGT_CONV2_BASE) + int'(C2_W_COUNT);
+
+    always_comb begin
+        int a, la, r, e;
+        wgt_rdata_o = '0;
+        a = int'(wgt_addr_i);
+        wgt_rdata_o[7:0] = (a < int'(WGT_USED)) ? wgt_store[a] : 8'h00;
+        r = 0;
+        e = 0;
+        if (a >= int'(WGT_CONV1_BASE) && a < CONV1_END) begin
+            r = int'(RED_LEN_CONV1);
+            e = CONV1_END;
+        end else if (a >= int'(WGT_CONV2_BASE) && a < CONV2_END) begin
+            r = int'(RED_LEN_CONV2);
+            e = CONV2_END;
+        end
+        for (int i = 1; i < int'(FILT_PAR); i++) begin
+            la = a + i * r;
+            if (r != 0 && la < e) wgt_rdata_o[i*8 +: 8] = wgt_store[la];
+        end
+    end
     assign par_rdata_o = (int'(par_addr_i) < PAR_USED)   ? par_store[par_addr_i] : 32'h0;
 
 endmodule

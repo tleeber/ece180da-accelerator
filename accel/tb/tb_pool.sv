@@ -7,7 +7,7 @@
 //             compared with golden_p2.hex (48). All six vectors, both layers.
 //             Per run it also checks: every output written exactly once, no
 //             write or read outside the arrays, done_o is a single-cycle pulse,
-//             busy_o is low once done, and (separately) that a reset in the
+//             busy_o stays high through the done_o cycle and is low after it, and (separately) that a reset in the
 //             middle of a run leaves the engine idle and the next run correct.
 // Run:        sh accel/run.sh tb_pool
 // Prints:     ok/FAIL per layer per vector, then POOL PASS / POOL FAIL
@@ -29,11 +29,12 @@ module pool_probe #(
     input logic rst_n
 );
     localparam int LIMIT = 100_000;
+    localparam int WB = accel_cfg_pkg::ACT_WORD_BYTES;   // bytes per activation word
 
     logic        start;
     logic        busy, done;
     logic [10:0] src_addr, dst_addr;
-    logic [7:0]  src_rdata, dst_wdata;
+    logic [WB*8-1:0] src_rdata, dst_wdata;
     logic        dst_we;
 
     logic [7:0] src_mem [0:SRC_N-1];
@@ -42,7 +43,9 @@ module pool_probe #(
     logic       written [0:DST_N-1];
 
     // an out-of-range read returns garbage (EE) so it also corrupts the answer
-    assign src_rdata = (int'(src_addr) < SRC_N) ? src_mem[src_addr] : 8'hEE;
+    // source word = WB consecutive bytes (address is a pixel index at WB=3)
+    always_comb for (int b = 0; b < WB; b++)
+        src_rdata[b*8 +: 8] = (int'(src_addr) * WB + b < SRC_N) ? src_mem[int'(src_addr) * WB + b] : 8'hEE;
 
     pool_engine #(.IN_W(IN_W), .OUT_W(OUT_W), .C(C)) dut (
         .clk_i(clk), .rst_ni(rst_n), .start_i(start),
@@ -55,23 +58,26 @@ module pool_probe #(
 
     // ----- monitors ----------------------------------------------------------
     logic armed = 1'b0;
-    int   write_count, oor_reads, oor_writes, dup_writes, wide_done, both_flags;
+    int   write_count, oor_reads, oor_writes, dup_writes, wide_done, done_no_busy;
     logic prev_done = 1'b0;
 
     always @(posedge clk) begin
         if (armed) begin
-            if (busy && int'(src_addr) >= SRC_N) oor_reads++;
+            if (busy && int'(src_addr) * WB >= SRC_N) oor_reads++;
             if (dst_we) begin
-                write_count++;
-                if (int'(dst_addr) >= DST_N) oor_writes++;
-                else begin
-                    if (written[dst_addr]) dup_writes++;
-                    dst_mem[dst_addr] = dst_wdata;
-                    written[dst_addr] = 1'b1;
+                // pool writes the whole word (no byte enable)
+                for (int b = 0; b < WB; b++) begin
+                    write_count++;
+                    if (int'(dst_addr) * WB + b >= DST_N) oor_writes++;
+                    else begin
+                        if (written[int'(dst_addr) * WB + b]) dup_writes++;
+                        dst_mem[int'(dst_addr) * WB + b] = dst_wdata[b*8 +: 8];
+                        written[int'(dst_addr) * WB + b] = 1'b1;
+                    end
                 end
             end
             if (done && prev_done) wide_done++;
-            if (done && busy)      both_flags++;
+            if (done && !busy)     done_no_busy++;
             prev_done = done;
         end
     end
@@ -80,7 +86,7 @@ module pool_probe #(
         begin
             for (int i = 0; i < DST_N; i++) begin dst_mem[i] = 8'h00; written[i] = 1'b0; end
             write_count = 0; oor_reads = 0; oor_writes = 0; dup_writes = 0;
-            wide_done = 0; both_flags = 0; prev_done = 1'b0;
+            wide_done = 0; done_no_busy = 0; prev_done = 1'b0;
         end
     endtask
 
@@ -119,7 +125,7 @@ module pool_probe #(
             if (oor_writes != 0) begin $display("    FAIL %s: %0d writes outside the dest array",  NAME, oor_writes);  errors++; end
             if (dup_writes != 0) begin $display("    FAIL %s: %0d outputs written twice",          NAME, dup_writes);  errors++; end
             if (wide_done  != 0) begin $display("    FAIL %s: done_o was high for more than 1 cycle", NAME);          errors++; end
-            if (both_flags != 0) begin $display("    FAIL %s: done_o and busy_o high together",       NAME);          errors++; end
+            if (done_no_busy != 0) begin $display("    FAIL %s: busy_o low while done_o is high (must stay high through done)",       NAME);          errors++; end
             if (busy) begin $display("    FAIL %s: busy_o still high after done", NAME); errors++; end
 
             for (int i = 0; i < DST_N; i++) begin

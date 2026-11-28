@@ -16,7 +16,7 @@
 //             Every run also checks: exactly 10 writes, addresses 0..9 in order,
 //             no writes outside busy, source/weight/param addresses stay in
 //             range, done_o is a 1-cycle pulse, argmax_o valid AT done_o and
-//             unchanged afterwards, busy_o low once done.
+//             unchanged afterwards, busy_o high through the done_o cycle, low after it.
 // Run:        sh accel/run.sh tb_fc
 // Prints:     ok/FAIL per case with logit index, got, expected; FC PASS / FC FAIL
 // Status:     DONE (harness)
@@ -63,7 +63,7 @@ module tb_fc;
     logic signed [31:0] res_mem [0:15];
     logic               armed = 1'b0;
     int                 res_writes, next_idx, order_errs, oor_writes, we_idle;
-    int                 bad_ranges, wide_done, both_flags, done_count;
+    int                 bad_ranges, wide_done, done_no_busy, done_count;
     logic [3:0]         arg_at_done;
     logic               prev_done = 1'b0;
 
@@ -86,7 +86,7 @@ module tb_fc;
             end
             if (done) begin arg_at_done = argmax; done_count++; end
             if (done && prev_done) wide_done++;
-            if (done && busy)      both_flags++;
+            if (done && !busy)     done_no_busy++;
             prev_done = done;
         end
     end
@@ -95,7 +95,7 @@ module tb_fc;
         begin
             for (int i = 0; i < 16; i++) res_mem[i] = 32'sh0BADF00D;
             res_writes = 0; next_idx = 0; order_errs = 0; oor_writes = 0; we_idle = 0;
-            bad_ranges = 0; wide_done = 0; both_flags = 0; done_count = 0;
+            bad_ranges = 0; wide_done = 0; done_no_busy = 0; done_count = 0;
             arg_at_done = 4'hF; prev_done = 1'b0;
         end
     endtask
@@ -156,7 +156,7 @@ module tb_fc;
             if (we_idle != 0)      begin $display("    FAIL %s: result write while busy_o low", tag); errors++; end
             if (bad_ranges != 0)   begin $display("    FAIL %s: %0d out-of-range source/weight/param reads", tag, bad_ranges); errors++; end
             if (wide_done != 0)    begin $display("    FAIL %s: done_o was high for more than 1 cycle", tag); errors++; end
-            if (both_flags != 0)   begin $display("    FAIL %s: done_o and busy_o high together", tag); errors++; end
+            if (done_no_busy != 0)   begin $display("    FAIL %s: busy_o low while done_o is high (must stay high through done)", tag); errors++; end
             if (busy)              begin $display("    FAIL %s: busy_o still high after done", tag); errors++; end
             if (done_count != 1)   begin $display("    FAIL %s: done_o pulsed %0d times", tag, done_count); errors++; end
 

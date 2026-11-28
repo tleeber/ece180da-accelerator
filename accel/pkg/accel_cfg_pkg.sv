@@ -47,6 +47,9 @@ module cfg_check;
     if (!(FILT_PAR == 1 || FILT_PAR == 3)) begin : chk_filt_par
         $error("accel_cfg_pkg: FILT_PAR must be 1 or 3, got %0d", FILT_PAR);
     end
+    if (FILT_PAR == 3 && ACT_WORD_BYTES != 3) begin : chk_filt_word
+        $error("accel_cfg_pkg: FILT_PAR = 3 needs ACT_WORD_BYTES = 3 (one 3-byte word per position)");
+    end
     if (TAP_PAR < 1 || TAP_PAR > 25) begin : chk_tap_par
         $error("accel_cfg_pkg: TAP_PAR must be 1..25, got %0d", TAP_PAR);
     end
