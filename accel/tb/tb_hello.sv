@@ -7,6 +7,16 @@
 // Run:        sh accel/run.sh tb_hello      (from the REPO ROOT)
 // Expect:     MAGIC 434e4e01, shift1 8, wgt[0] e9, then "hello world OK"
 // Status:     DONE (tested)
+//
+// WHAT THIS TESTS
+//   A toolchain sanity check only. It proves Verilator compiles, the stand-in
+//   package/interface files are found, and a vector folder loads through the
+//   instructors' cnn_ext_mem (MAGIC word, shift1, first weight, first pixel).
+// WHAT IT DOES NOT TEST
+//   Any accelerator logic.
+// IF IT FAILS
+//   Look at the toolchain, not the RTL: is Verilator installed, are you in the
+//   repo root, does OoOFinalProject-Files/tb/vectors/v0_box exist?
 // =============================================================================
 module tb_hello;
     import accelerator_cnn_pkg::*;

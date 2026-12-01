@@ -26,6 +26,25 @@
 // Note:       Reads the top's internals (dut.res, dut.u_act_a.mem, dut.u_act_b.mem and the
 //             engine write ports) by hierarchical name. If you rename those
 //             signals in accelerator_top.sv, update them here.
+//
+// WHAT THIS TESTS
+//   The whole accelerator, end to end, through the CSR interface, using the
+//   instructors' memory model. It checks the final 16-word result block AND every
+//   layer separately (conv1, pool1, conv2, pool2 writes against the golden files),
+//   so a failure points at one stage. It also covers:
+//   - the weight loader reloading weights for each new job
+//   - the image offset (0 .. 1264) and nothing read outside the 784-pixel window
+//   - a repeated job, a bad job that raises error, and recovery
+//   - the cycle counters adding up to dbg_cycles_o
+//   - any extra vector folders listed in accel/vectors_extra/list.txt (directed
+//     cases and real MNIST digits from accel/tools/)
+// WHAT IT DOES NOT TEST
+//   The instructors' own tb_accelerator (not yet runnable without acc_debug_if),
+//   the real CPU, or memory read latency other than same-cycle.
+// IF IT FAILS
+//   The first MISMATCH line names the stage. Then run that engine's own test
+//   (tb_conv1, tb_conv2, tb_pool, tb_fc) to see whether the bug is in the engine
+//   or in how accelerator_top connects it.
 // =============================================================================
 
 // Watches one engine's write port and compares it with a golden file.
@@ -340,6 +359,8 @@ module tb_top;
         logic [7:0] img_copy [0:IMG_PIXELS-1];
         logic [31:0] offs [6] = '{32'd0, 32'd1, 32'h123, 32'h3FF, 32'h400, 32'd1264};
         int e;
+        int fd, nr, n_extra, n_extra_ok, errs_before;
+        string xdir;
 
         $display("=== accelerator_top (end to end) ===");
         do_reset();
@@ -351,6 +372,27 @@ module tb_top;
         check_vector(vecs[3], 32'h000);
         check_vector(vecs[4], 32'h000);
         check_vector(vecs[5], 32'h400);
+
+        // ---- 1b. optional extra vectors: one directory per line in
+        //          accel/vectors_extra/list.txt (made by accel/tools/*.py). Each
+        //          folder has the same files as the instructors' vectors. Skipped
+        //          silently when the list does not exist. -------------------------------
+        fd = $fopen("accel/vectors_extra/list.txt", "r");
+        if (fd != 0) begin
+            $display("  -- extra vectors from accel/vectors_extra/list.txt");
+            n_extra = 0; n_extra_ok = 0;
+            while (!$feof(fd)) begin
+                nr = $fscanf(fd, "%s\n", xdir);
+                if (nr == 1) begin
+                    errs_before = total_errors;
+                    check_vector(xdir, 32'h000);
+                    n_extra++;
+                    if (total_errors == errs_before) n_extra_ok++;
+                end
+            end
+            $fclose(fd);
+            $display("  extra vectors: %0d of %0d match the reference", n_extra_ok, n_extra);
+        end
 
         // ---- 2. image-offset sweep with garbage everywhere else ------------------------
         $display("  -- image offset sweep (v0 image, garbage outside the window)");

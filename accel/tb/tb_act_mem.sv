@@ -1,6 +1,20 @@
 // =============================================================================
-// tb_act_mem.sv -- byte-enable and read/write behavior of act_mem
-// Checks both supported word widths (1 and 3 bytes).
+// tb_act_mem.sv -- unit test for act_mem (byte-enable and read/write behavior)
+// Run:        sh accel/run.sh tb_act_mem
+// Prints:     ACT_MEM PASS / ACT_MEM FAIL
+//
+// WHAT THIS TESTS
+//   act_mem, the activation memory used for ACT_A and ACT_B:
+//   - a 3-byte word write, then read back
+//   - byte enables: writing one lane (or lanes 0 and 2) leaves the other lanes alone
+//   - no enable bits, or write-enable low: nothing changes
+//   - other addresses are not disturbed
+//   - the 1-byte-word instance (the F=1 / W=1 build)
+// WHAT IT DOES NOT TEST
+//   Read timing beyond "combinational read" (the design assumes same-cycle reads),
+//   or how the top wires the memory (tb_top covers that).
+// IF IT FAILS
+//   Look at act_mem.sv: the per-lane write enable logic.
 // =============================================================================
 module tb_act_mem;
     logic clk = 0;

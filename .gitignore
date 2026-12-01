@@ -10,3 +10,10 @@ build/
 .DS_Store
 *.swp
 .vscode/
+# generated test data and Python artifacts (regenerate with accel/tools/*.py)
+accel/vectors_extra/
+accel/vectors_mnist/
+accel/tools/_mnist/
+accel/tools/mnist_float.npz
+__pycache__/
+*.pyc

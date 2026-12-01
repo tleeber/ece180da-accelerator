@@ -12,6 +12,21 @@
 // Run:        sh accel/run.sh tb_pool
 // Prints:     ok/FAIL per layer per vector, then POOL PASS / POOL FAIL
 // Status:     DONE (harness)
+//
+// WHAT THIS TESTS
+//   pool_engine (2x2 max pooling, 3 channels) for BOTH of its uses in one bench:
+//   pool1 (24x24x3 -> 12x12x3, from golden_a1) and pool2 (8x8x3 -> 4x4x3, from golden_a2):
+//   - all outputs correct on six vectors, each written exactly once
+//   - reads outside the source array return garbage (0xEE), so an over-read corrupts
+//     the answer and is also counted
+//   - done_o is a one-cycle pulse, busy_o high through it and low after
+//   - the same vector twice gives the same result (clean restart)
+//   - a reset in the middle of a run leaves the engine idle and the next run correct
+//   - at 3-byte words the engine reads and writes whole pixels (all 3 channels at once)
+// WHAT IT DOES NOT TEST
+//   How the top connects pool to the activation memories (tb_top does).
+// IF IT FAILS
+//   Look at pool_engine.sv: window addressing, channel handling, word-width logic.
 // =============================================================================
 
 // One pool_engine plus its private source array and write capture.

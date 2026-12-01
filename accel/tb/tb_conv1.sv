@@ -14,6 +14,23 @@
 //             exact bad pixel). A failure here means your RTL is wrong.
 // Status:     DONE (harness). conv_engine has no src_base_i port, so this bench
 //             adds the image offset itself, exactly as accelerator_top does.
+//
+// WHAT THIS TESTS
+//   conv_engine configured as layer 1 (28x28x1 image -> 24x24x3, 5x5 kernel),
+//   alone, with the image read from the instructors' memory model:
+//   - every one of the 1728 output bytes equals golden_a1.hex on all six vectors
+//   - each output is written exactly once (no duplicates, none outside the array)
+//   - image reads stay inside the 784-pixel image, weight reads inside conv1's
+//     75 weights, parameter reads only shift1 and the three conv1 biases
+//   - v5 runs with the image at offset 0x400 (the bench adds the offset like the top does)
+//   - busy_o stays high through the done_o cycle and is low after it
+//   - works with the current word width and filter parallelism: with F=3 the
+//     weight response is lane i = WGT[addr + i*25] (what weight_loader provides)
+// WHAT IT DOES NOT TEST
+//   Reset in the middle of a run (tb_conv2 / tb_pool / tb_top do), or the real
+//   weight_loader (tb_top does).
+// IF IT FAILS
+//   Look at conv_engine.sv: tap order, bias/shift word use, byte-enable writes.
 // =============================================================================
 module tb_conv1;
     import accelerator_cnn_pkg::*;

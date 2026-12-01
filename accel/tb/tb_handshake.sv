@@ -29,10 +29,36 @@
 //                  first appears, the 10 logits and the digit are already final)
 //              C13 busy is high during the job and low when idle (the gap the
 //                  earlier suite missed)
+//              C14 a second activate pulse while the job is running neither restarts
+//                  nor corrupts it (busy rises once, result correct)
+//              C15 back-to-back jobs with ZERO idle cycles between them (activate
+//                  raised the cycle after done clears)
+//              C16 constrained-random CSR fuzz: 40 jobs mixing good / bad offsets
+//                  and lengths, held vs pulsed activate, random hold times, and
+//                  random mid-job resets; every outcome is predicted and checked
+//              Monitors that run through the WHOLE simulation: done/error/busy are
+//              never X after reset, error never appears without done, and done and
+//              busy are never high together.
+//              C12's reset points are scaled to the measured job length, and the
+//              case fails if a reset point lands after the job already finished.
 // Run:        sh accel/run.sh tb_handshake
 // Prints:     ok / FAIL per case, then HANDSHAKE PASS / HANDSHAKE FAIL
 // Status:     DONE (harness)
 // Note:       Result checks read dut.res by hierarchical name (see tb_top.sv).
+//
+// WHAT THIS TESTS
+//   The CSR-facing protocol of accelerator_top (activate / done / error and the
+//   debug outputs) with the real engines running underneath. In plain words:
+//   the accelerator starts only when told, finishes with done held until the
+//   CPU drops activate, rejects bad offsets and lengths with error (and clears
+//   MAGIC), latches its configuration, survives a reset at any point in a job,
+//   and recovers afterwards. C14-C16 and the monitors add a second activate pulse
+//   mid-job, back-to-back jobs, and a 40-job random fuzz.
+// WHAT IT DOES NOT TEST
+//   The real CSR unit or the CPU driving these signals, or timing behavior on an FPGA.
+// IF IT FAILS
+//   The case name tells you which rule broke; look at the control state machine in
+//   accelerator_top.sv (S_IDLE .. S_ERR_DONE) and how it latches loc_q / len_q.
 // =============================================================================
 module tb_handshake;
     import accelerator_cnn_pkg::*;
@@ -64,6 +90,18 @@ module tb_handshake;
         if (dbg_busy) busy_cnt++;
         if (dbg_busy && !prev_busy) busy_rises++;
         prev_busy = dbg_busy;
+    end
+
+    // ----- whole-simulation protocol monitors -----------------------------------------
+    int   mon_x = 0, mon_err_nodone = 0, mon_done_busy = 0;
+    logic mon_live = 1'b0, prev_rst_n = 1'b0;
+    always @(posedge clk) begin
+        if (mon_live && rst_n && prev_rst_n) begin
+            if ($isunknown({csr_if.done, csr_if.error, dbg_busy})) mon_x++;
+            if (csr_if.error === 1'b1 && csr_if.done !== 1'b1)     mon_err_nodone++;
+            if (csr_if.done  === 1'b1 && dbg_busy === 1'b1)        mon_done_busy++;
+        end
+        prev_rst_n = rst_n;
     end
 
     logic [31:0] ex [0:15];
@@ -139,6 +177,7 @@ module tb_handshake;
             @(negedge clk);
             rst_n = 1'b1;
             @(posedge clk); #1;
+            mon_live = 1'b1;
         end
     endtask
 
@@ -236,7 +275,16 @@ module tb_handshake;
 
     // ===================================================================================
     int e_before;
+    // base reset points were chosen for a ~70152-cycle job; C12 scales the large ones to the
+    // measured job length so every state (conv1 ... WRITE_RES, DONE) is still interrupted
     int reset_points [14] = '{1, 2, 5, 17, 18, 100, 30000, 51870, 53000, 60000, 69500, 69700, 70100, 70152};
+    int job_cycles = 0;
+    int rp;
+    logic [31:0] rng = 32'hC5A11E01;
+    function automatic logic [31:0] rnd();     // xorshift32, deterministic
+        rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5;
+        return rng;
+    endfunction
 
     initial begin
         $display("=== accelerator_top handshake ===");
@@ -342,20 +390,28 @@ module tb_handshake;
 
         // ---- C12 reset in the middle of a job ---------------------------------------------------------------------------
         begin_case("C12 reset at 14 points through the job, then a correct job");
+        // measure this build's job length first
+        job(32'h000, IMG_PIXELS, 1'b0, 0, 1'b0, 1'b0);
+        job_cycles = int'(dbg_cycles);
+        $display("         (measured job length %0d cycles; reset points scaled from 70152)", job_cycles);
         foreach (reset_points[p]) begin
+            rp = (reset_points[p] >= 1000) ? (reset_points[p] * job_cycles) / 70152 : reset_points[p];
+            if (rp < 1) rp = 1;
             @(negedge clk);
             csr_if.memory_location = 32'h000;
             csr_if.length          = IMG_PIXELS;
             csr_if.activate        = 1'b1;
-            repeat (reset_points[p]) @(posedge clk);
+            repeat (rp) @(posedge clk);
+            // all but the last two points must interrupt the job, not follow it
+            if (p < 12 && csr_if.done) fail($sformatf("reset point %0d (cycle %0d) is after the job already finished", p, rp));
             do_reset();                                      // drops activate, pulses reset
             if (csr_if.done || csr_if.error || dbg_busy)
                 fail($sformatf("not idle after reset at cycle %0d (done=%b error=%b busy=%b)",
-                               reset_points[p], csr_if.done, csr_if.error, dbg_busy));
+                               rp, csr_if.done, csr_if.error, dbg_busy));
             repeat (5) @(posedge clk);
-            if (csr_if.done || dbg_busy) fail($sformatf("job restarted after reset at cycle %0d", reset_points[p]));
+            if (csr_if.done || dbg_busy) fail($sformatf("job restarted after reset at cycle %0d", rp));
             job(32'h000, IMG_PIXELS, 1'b0, 0, 1'b0, 1'b0);
-            check_result($sformatf("after reset at cycle %0d", reset_points[p]));
+            check_result($sformatf("after reset at cycle %0d", rp));
         end
         // reset while done is being held
         @(negedge clk);
@@ -385,6 +441,112 @@ module tb_handshake;
             for (int k = 0; k < 50; k++) begin @(posedge clk); if (!dbg_busy) low_idle++; end
             if (low_idle != 50) fail($sformatf("dbg_busy_o was low only %0d of 50 idle cycles", low_idle));
         end
+        end_case();
+
+
+        // ---- C14 a second activate pulse while the job is running --------------------------
+        begin_case("C14 second activate pulse during a job: no restart, no corruption");
+        load_vec(V0);
+        begin
+            int guard14 = 0;
+            for (int i = 0; i < RES_WORDS; i++) dut.res[i] = 32'hDEAD_BEE0 + i;
+            busy_cnt = 0; busy_rises = 0;
+            @(negedge clk);
+            csr_if.memory_location = 32'h000; csr_if.length = IMG_PIXELS; csr_if.activate = 1'b1;
+            @(negedge clk); csr_if.activate = 1'b0;
+            repeat (job_cycles / 4) @(posedge clk);          // well inside the job
+            @(negedge clk); csr_if.activate = 1'b1;          // second pulse
+            @(negedge clk); csr_if.activate = 1'b0;
+            while (!csr_if.done && guard14 < GOOD_LIMIT) begin @(posedge clk); guard14++; end
+            if (!csr_if.done) fail("done never asserted after the double pulse");
+            else begin
+                if (csr_if.error) fail("error raised by the double pulse");
+                check_result("double pulse");
+                guard14 = 0;
+                while (csr_if.done && guard14 < 1000) begin @(posedge clk); guard14++; end
+                repeat (200) @(posedge clk);
+                if (dbg_busy || csr_if.done) fail("a second job started after the double pulse");
+                if (busy_rises != 1) fail($sformatf("dbg_busy_o rose %0d times (expected 1)", busy_rises));
+                if (int'(dbg_cycles) != busy_cnt) fail($sformatf("dbg_cycles_o %0d != busy cycles %0d", dbg_cycles, busy_cnt));
+            end
+        end
+        end_case();
+
+        // ---- C15 back-to-back jobs, zero idle cycles --------------------------------------------
+        begin_case("C15 back-to-back jobs: activate raised the cycle after done clears");
+        begin
+            int g15;
+            for (int n = 0; n < 3; n++) begin
+                for (int i = 0; i < RES_WORDS; i++) dut.res[i] = 32'hDEAD_BEE0 + i;
+                @(negedge clk);
+                csr_if.memory_location = 32'h000; csr_if.length = IMG_PIXELS; csr_if.activate = 1'b1;
+                g15 = 0;
+                while (!csr_if.done && g15 < GOOD_LIMIT) begin @(posedge clk); g15++; end
+                if (!csr_if.done) begin fail($sformatf("job %0d: done never asserted", n)); n = 3; end
+                else begin
+                    check_result($sformatf("back-to-back job %0d", n));
+                    @(negedge clk); csr_if.activate = 1'b0;
+                    g15 = 0;
+                    while (csr_if.done && g15 < 1000) begin @(posedge clk); g15++; end
+                    if (csr_if.done) begin fail("done did not clear"); n = 3; end
+                end
+            end
+            repeat (50) @(posedge clk);
+        end
+        end_case();
+
+        // ---- C16 constrained-random CSR fuzz ------------------------------------------------------
+        begin_case("C16 random CSR fuzz: 40 mixed jobs, outcomes predicted and checked");
+        begin
+            int n_good = 0, n_bad = 0, n_rst = 0;
+            logic [31:0] loc16, len16;
+            int off16, kind16, hold16, rcy16;
+            for (int it = 0; it < 40; it++) begin
+                kind16 = int'(rnd() % 10);
+                hold16 = int'(rnd() % 20);
+                if (kind16 <= 3) begin                       // good job, random offset, held or pulsed
+                    off16 = int'(rnd() % 1265);              // 0..1264 is the legal range
+                    place_image(off16);
+                    job(32'(off16), IMG_PIXELS, 1'b0, hold16, (rnd() % 2) == 0, 1'b0);
+                    check_result($sformatf("fuzz %0d good off=%0d", it, off16));
+                    n_good++;
+                end else if (kind16 <= 5) begin              // bad offset, good length
+                    loc16 = 32'd1265 + (rnd() % 800);
+                    if (rnd() % 4 == 0) loc16 = rnd() | 32'h8000_0000;
+                    bad_job(loc16, IMG_PIXELS, $sformatf("fuzz %0d bad off=%0h", it, loc16));
+                    n_bad++;
+                end else if (kind16 <= 7) begin              // good offset, bad length
+                    len16 = rnd() % 2000;
+                    if (len16 == IMG_PIXELS) len16 = 32'd783;
+                    if (rnd() % 4 == 0) begin len16 = rnd(); if (len16 == IMG_PIXELS) len16 = 32'd1; end
+                    bad_job(32'(rnd() % 1265), len16, $sformatf("fuzz %0d bad len=%0d", it, len16));
+                    n_bad++;
+                end else if (kind16 == 8) begin              // reset at a random point, then a good job
+                    off16 = int'(rnd() % 1265);
+                    place_image(off16);
+                    rcy16 = 1 + int'(rnd() % (job_cycles - 10));
+                    @(negedge clk);
+                    csr_if.memory_location = 32'(off16); csr_if.length = IMG_PIXELS; csr_if.activate = 1'b1;
+                    repeat (rcy16) @(posedge clk);
+                    do_reset();
+                    if (csr_if.done || csr_if.error || dbg_busy) fail($sformatf("fuzz %0d: not idle after reset at %0d", it, rcy16));
+                    job(32'(off16), IMG_PIXELS, 1'b0, 0, 1'b0, 1'b0);
+                    check_result($sformatf("fuzz %0d after reset at %0d", it, rcy16));
+                    n_rst++;
+                end else begin                               // both bad
+                    bad_job(32'd1265 + (rnd() % 100), 32'd1 + (rnd() % 700), $sformatf("fuzz %0d both bad", it));
+                    n_bad++;
+                end
+            end
+            $display("         (fuzz: %0d good, %0d rejected, %0d reset-recovery jobs)", n_good, n_bad, n_rst);
+        end
+        end_case();
+
+        // ---- whole-simulation monitors ----------------------------------------------------------------
+        begin_case("MON protocol monitors over the whole simulation");
+        if (mon_x != 0)           fail($sformatf("done/error/busy were X or Z on %0d cycles after reset", mon_x));
+        if (mon_err_nodone != 0)  fail($sformatf("error was high without done on %0d cycles", mon_err_nodone));
+        if (mon_done_busy != 0)   fail($sformatf("done and dbg_busy_o were both high on %0d cycles", mon_done_busy));
         end_case();
 
         $display("");

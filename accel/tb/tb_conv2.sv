@@ -15,6 +15,19 @@
 // Prints:     ok/FAIL per vector with (oy, ox, oc), got, expected; then
 //             CONV2 PASS / CONV2 FAIL
 // Status:     DONE (harness)
+//
+// WHAT THIS TESTS
+//   conv_engine configured as layer 2 (12x12x3 -> 8x8x3, 5x5 kernel), fed
+//   pool1's golden output (golden_p1.hex) and compared with golden_a2.hex:
+//   - all 192 outputs correct on six vectors, each written exactly once
+//   - source, weight and parameter addresses stay in their legal ranges
+//   - done_o is a one-cycle pulse, busy_o stays high through it and is low after
+//   - a reset in the middle of a run leaves the engine idle and the next run correct
+//   - with F=3 the weight response is lane i = WGT[addr + i*75]
+// WHAT IT DOES NOT TEST
+//   The pool1 -> conv2 handoff inside the top (tb_top checks the layers together).
+// IF IT FAILS
+//   Look at conv_engine.sv: 3-channel indexing, the 75-tap order, F=3 lane use.
 // =============================================================================
 module tb_conv2;
     import accelerator_cnn_pkg::*;

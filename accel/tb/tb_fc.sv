@@ -20,6 +20,22 @@
 // Run:        sh accel/run.sh tb_fc
 // Prints:     ok/FAIL per case with logit index, got, expected; FC PASS / FC FAIL
 // Status:     DONE (harness)
+//
+// WHAT THIS TESTS
+//   fc_engine (48 inputs -> 10 logits, then the argmax = the predicted digit):
+//   - golden: logits and digit match expected.hex on six vectors
+//   - directed argmax cases: ties go to the lowest index, all-equal, all-negative,
+//     INT_MIN / INT_MAX, maximum at index 0 and at index 9
+//   - the input pixel is UNSIGNED: 255 * 127 and 255 * -128 give the right sign
+//   - 300 random trials against a model in this file (itself checked against the goldens)
+//   - timing: exactly 10 writes at addresses 0..9, done_o a one-cycle pulse, argmax
+//     valid at done and stable after, busy_o high through done and low after
+//   - a reset in the middle of a run, then a correct run
+// WHAT IT DOES NOT TEST
+//   That the weights the real weight_loader hands to fc have the right layout
+//   (tb_top does), or reading fc inputs from the 3-byte activation memory.
+// IF IT FAILS
+//   Look at fc_engine.sv: accumulation, bias read, or argmax tie-breaking.
 // =============================================================================
 module tb_fc;
     import accelerator_cnn_pkg::*;

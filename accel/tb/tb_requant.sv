@@ -12,6 +12,17 @@
 //             keeps |sum + bias| < 2^31 so the two agree. (A real layer never
 //             gets near 2^31: the largest conv sum is 25*255*128 = ~816k.)
 // Status:     DONE (harness)
+//
+// WHAT THIS TESTS
+//   requant_unit, the step that turns a 32-bit sum into one activation byte:
+//   add bias -> negative becomes 0 (ReLU) -> shift right with NO rounding ->
+//   clamp to 255. Corner cases include the exact 255/256 boundary at every
+//   shift, a bias that flips the sign, INT_MAX / INT_MIN, then 8000 random cases.
+// WHAT IT DOES NOT TEST
+//   That the conv engine feeds it the right shift and bias words (tb_conv1,
+//   tb_conv2 and tb_top check that through the golden outputs).
+// IF IT FAILS
+//   Look at requant_unit.sv: sign handling, shift type (must be arithmetic) or clamp.
 // =============================================================================
 module tb_requant;
     logic signed [31:0] sum_i, bias_i;

@@ -8,6 +8,19 @@
 // Run:        sh accel/run.sh tb_mac_lane       (top module must be tb_mac_lane)
 // Prints:     PASS or FAIL with the first few mismatches
 // Status:     should be done
+//
+// WHAT THIS TESTS
+//   mac_lane, the multiply-accumulate unit inside the conv engine:
+//   - signedness: the pixel is UNSIGNED (0..255), the weight is SIGNED (-128..127),
+//     so 255 * -128 and 255 * 127 are the extreme products
+//   - first_i starts a new sum, last_i ends it, and sum_valid_o pulses exactly
+//     2 cycles after the last tap (the engine relies on that fixed latency)
+//   - a 25-tap sum (a conv1 output) and 1000 random sums against a behavioral model
+// WHAT IT DOES NOT TEST
+//   More than one tap per cycle (TAP_PAR > 1 does not exist yet), or how the
+//   conv engine uses the lane.
+// IF IT FAILS
+//   Look at mac_lane.sv: signed/unsigned handling or the pipeline latency.
 // =============================================================================
 
 // module tb_mac_lane;

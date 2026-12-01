@@ -11,10 +11,10 @@
 package accel_cfg_pkg;
     import accelerator_pkg::*;
 
-    // ---- knobs (today's design: one lane, byte-wide memories) ----
-    localparam int unsigned FILT_PAR       = 1;   // filters per cycle: 1 or 3
+    // ---- knobs (default = fastest verified profile: 3 filters in parallel, 3-byte words) ----
+    localparam int unsigned FILT_PAR       = 3;   // filters per cycle: 1 or 3
     localparam int unsigned TAP_PAR        = 1;   // products per lane per cycle: 1..25
-    localparam int unsigned ACT_WORD_BYTES = 1;   // activation word: 1 or 3 bytes
+    localparam int unsigned ACT_WORD_BYTES = 3;   // activation word: 1 or 3 bytes
     localparam int unsigned MEM_READ_LAT   = 0;   // memory read latency: 0 or 1
 
     // ---- derived (never typed by hand) ----
