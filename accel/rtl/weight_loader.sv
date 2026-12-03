@@ -23,25 +23,28 @@ module weight_loader
     input  logic        rst_ni,
 
     // control
-    input  logic        ldr_flush_i,
-    input  logic        ldr_req_i,
+    input  logic        ldr_flush_i,    // new job: abort any load and forget every layer
+    input  logic        ldr_req_i,      // one-cycle pulse: load the layer named by ldr_layer_i
     input  layer_e      ldr_layer_i,
-    output logic        ldr_busy_o,
-    output logic [2:0]  ldr_ready_o,
+    output logic        ldr_busy_o,     // high while copying
+    output logic [2:0]  ldr_ready_o,    // one bit per layer: 1 = that layer's weights are loaded
 
     // mirror read ports (served from local storage)
+    // what the engines read: same shape as the course memory (address in, data out, same cycle)
     input  logic [WGT_ADDR_W-1:0]   wgt_addr_i,
     output logic [FILT_PAR*TAP_PAR*8-1:0] wgt_rdata_o,
     input  logic [PARAM_ADDR_W-1:0] par_addr_i,
     output logic [31:0]             par_rdata_o,
 
     // course memories
+    // what the loader reads: the course WGT and PARAM memories
     output logic [WGT_ADDR_W-1:0]   ext_wgt_addr_o,
     input  logic [7:0]              ext_wgt_rdata_i,
     output logic [PARAM_ADDR_W-1:0] ext_par_addr_o,
     input  logic [31:0]             ext_par_rdata_i
 );
 
+    // Build-time check: this loader needs same-cycle reads, 1 or 3 filters, 1 tap per cycle.
     if (MEM_READ_LAT != 0 || !(FILT_PAR == 1 || FILT_PAR == 3) || TAP_PAR != 1) begin : chk_loader_cfg
         $error("weight_loader: supports MEM_READ_LAT=0, FILT_PAR=1 or 3, TAP_PAR=1 only");
     end
@@ -51,12 +54,13 @@ module weight_loader
     localparam int unsigned PAR_USED = PAR_FC_B + FC_O;            // 20
     localparam int unsigned CNT_W    = 9;                          // counts up to 480
 
-    logic [7:0]  wgt_store [WGT_USED];
-    logic [31:0] par_store [PAR_USED];
+    // On-chip copies that the engines read instead of the course memory
+    logic [7:0]  wgt_store [WGT_USED];     // weight bytes
+    logic [31:0] par_store [PAR_USED];     // shift words and bias words
 
-    layer_e           cur_layer_q;
-    logic             loading_q;
-    logic [CNT_W-1:0] idx_q;
+    layer_e           cur_layer_q;         // layer being copied right now
+    logic             loading_q;           // 1 while a copy is in progress
+    logic [CNT_W-1:0] idx_q;               // how many weight bytes have been copied so far
 
     // ---- per-layer load description ----
     logic [WGT_ADDR_W-1:0]   base_c;       // first WGT address of the layer
@@ -67,6 +71,8 @@ module weight_loader
     logic [PARAM_ADDR_W-1:0] shift_word_c;
 
     always_comb begin
+        // Per-layer "order sheet": where the weights start, how many bytes, how many parameter words.
+        // Defaults describe conv1; the case below overrides them for conv2 and FC.
         base_c = WGT_CONV1_BASE[WGT_ADDR_W-1:0];
         nw_c = CNT_W'(C1_W_COUNT);
         np_c = CNT_W'(1 + C1_OC);
@@ -94,14 +100,18 @@ module weight_loader
 
     // ---- load FSM ----
 
+    // Still weights / parameter words left to copy for this layer?
     wire w_active = loading_q && (idx_q < nw_c);
     wire p_active = loading_q && (idx_q < np_c);
 
     // parameter word for step idx: conv = shift word, then the 3 biases; fc = 10 biases
+    // Which parameter word to fetch this step: conv layers fetch the shift word first, then the biases;
+    // FC fetches just its biases.
     wire [PARAM_ADDR_W-1:0] par_idx_addr =
         has_shift_c ? ((idx_q == 0) ? shift_word_c : par_first_c + PARAM_ADDR_W'(idx_q - 1'b1))
                     : par_first_c + PARAM_ADDR_W'(idx_q);
 
+    // Weight address asked of the course memory = start of the layer + how far we have copied
     assign ext_wgt_addr_o = base_c + WGT_ADDR_W'(idx_q);
     assign ext_par_addr_o = par_idx_addr;
 
@@ -112,14 +122,17 @@ module weight_loader
             cur_layer_q <= LAYER_CONV1;
             ldr_ready_o <= '0;
         end else begin
+            // Priority: flush first, then a copy in progress, then a new request.
             if (ldr_flush_i) begin
                 // abort anything in progress and forget every layer
                 loading_q   <= 1'b0;
                 idx_q       <= '0;
                 ldr_ready_o <= '0;
             end else if (loading_q) begin
+                // Save what the course memory returned (same cycle as the address)
                 if (w_active) wgt_store[ext_wgt_addr_o] <= ext_wgt_rdata_i;
                 if (p_active) par_store[ext_par_addr_o] <= ext_par_rdata_i;
+                // Last weight copied: stop and set this layer's ready bit
                 if (idx_q == nw_c - 1'b1) begin
                     loading_q <= 1'b0;
                     idx_q     <= '0;
@@ -127,7 +140,7 @@ module weight_loader
                 end else begin
                     idx_q <= idx_q + 1'b1;
                 end
-            end else if (ldr_req_i) begin
+            end else if (ldr_req_i) begin   // idle and asked to load: remember the layer and start copying
                 cur_layer_q <= ldr_layer_i;
                 loading_q   <= 1'b1;
                 idx_q       <= '0;
@@ -152,6 +165,7 @@ module weight_loader
         int a, la, r, e;
         wgt_rdata_o = '0;
         a = int'(wgt_addr_i);
+        // Lane 0 = the byte at the requested address
         wgt_rdata_o[7:0] = (a < int'(WGT_USED)) ? wgt_store[a] : 8'h00;
         r = 0;
         e = 0;
@@ -163,6 +177,8 @@ module weight_loader
             e = CONV2_END;
         end
         for (int i = 1; i < int'(FILT_PAR); i++) begin
+            // Lane i = the same tap of filter i. Filters are stored one after another,
+            // so it sits i * r bytes after filter 0's weight (r = 25 for conv1, 75 for conv2).
             la = a + i * r;
             if (r != 0 && la < e) wgt_rdata_o[i*8 +: 8] = wgt_store[la];
         end

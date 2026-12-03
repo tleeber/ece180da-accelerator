@@ -29,7 +29,7 @@ module accelerator_top (
     // 1. STATES
     typedef enum logic [3:0] { S_IDLE, S_CHECK, S_CLEAR_RES, S_LOADW, S_CONV1, S_POOL1, S_LDW2, S_CONV2, S_POOL2, S_LDWF, S_FC, S_WRITE_RES, S_DONE, S_ERR_DONE } state_t;
     state_t state, prev_state;
-    wire entered = (state != prev_state);
+    wire entered = (state != prev_state);   // 1 on the first cycle of any new state
 
     // 2. JOB REGISTERS
     logic [31:0] loc_q, len_q;
@@ -37,6 +37,7 @@ module accelerator_top (
     logic [31:0] cnt_ldr, cnt_conv1, cnt_pool1, cnt_conv2, cnt_pool2, cnt_fc, cnt_hs; // cycle counters for layers
     logic [RES_ADDR_W-1:0] res_count;
 
+    // length is exactly 784 pixels and the image fits inside the image memory if good
     wire job_ok = (len_q == IMG_PIXELS) && (loc_q <= (IMG_MEM_BYTES - IMG_PIXELS));
 
     logic wr_phase;
@@ -64,12 +65,14 @@ module accelerator_top (
     logic [31:0] res_wdata;
     logic res_we;
 
+    // busy = working: every state except IDLE, DONE and ERR_DONE
     wire busy = state inside {S_CHECK, S_CLEAR_RES, S_LOADW, S_CONV1, S_POOL1, S_LDW2, S_CONV2, S_POOL2, S_LDWF, S_FC, S_WRITE_RES};
     wire job_start = (state == S_IDLE) && csr.activate;
 
     // 3. ENGINE START/DONE SIGNALS
     logic conv1_done, pool1_done, conv2_done, pool2_done, fc_done;
 
+    // Each engine's start is a one-cycle pulse on the first cycle of its state
     wire conv1_start = (state == S_CONV1) && entered;
     wire pool1_start = (state == S_POOL1) && entered;
     wire conv2_start = (state == S_CONV2) && entered;
@@ -118,6 +121,8 @@ module accelerator_top (
 
     // Flush at the end of a good check; request conv1 on entering S_LOADW,
     // conv2 on entering S_CONV1, fc on entering S_CONV2.
+    // Loader control: after a good check forget old weights; then request each layer's weights
+    // one layer ahead, so they are copied while the previous layer is computing.
     assign ldr_flush = (state == S_CHECK) && job_ok;
     assign ldr_req   = entered && (state == S_LOADW || state == S_CONV1 || state == S_CONV2);
     assign ldr_layer = (state == S_LOADW) ? LAYER_CONV1 : (state == S_CONV1) ? LAYER_CONV2 : LAYER_FC;
@@ -135,7 +140,7 @@ module accelerator_top (
     conv_engine #(
         .IN_W(28), .IN_C(1), .OUT_W(24), .OUT_C(3), .K(5),
         .WGT_BASE(WGT_CONV1_BASE), .BIAS_WORD(PAR_CONV1_B), .SHIFT_WORD(PAR_SHIFT1)
-    ) u_conv1 (
+    ) u_conv1 (   // conv1: reads the image from the course memory, writes act_mem A
         .clk_i(clk_i), .rst_ni(rst_ni), .start_i(conv1_start), .done_o(conv1_done), .busy_o(),
         .src_addr_o(c1_src_addr), .src_rdata_i({{(WB*8-8){1'b0}}, xmem.img_rdata}),   // IMG is one byte; zero-extend
         .wgt_addr_o(c1_wgt_addr), .wgt_rdata_i(ldr_wgt_rdata),
@@ -145,7 +150,7 @@ module accelerator_top (
 
     pool_engine #(
         .IN_W(24), .OUT_W(12), .C(3)
-    ) u_pool1 (
+    ) u_pool1 (   // pool1: reads A, writes B
         .clk_i(clk_i), .rst_ni(rst_ni), .start_i(pool1_start), .done_o(pool1_done), .busy_o(),
         .src_addr_o(p1_src_addr), .src_rdata_i(act_a_rdata),
         .dst_addr_o(p1_dst_addr), .dst_wdata_o(p1_dst_wdata), .dst_we_o(p1_dst_we)
@@ -154,7 +159,7 @@ module accelerator_top (
     conv_engine #(
         .IN_W(12), .IN_C(3), .OUT_W(8), .OUT_C(3), .K(5),
         .WGT_BASE(WGT_CONV2_BASE), .BIAS_WORD(PAR_CONV2_B), .SHIFT_WORD(PAR_SHIFT2)
-    ) u_conv2 (
+    ) u_conv2 (   // conv2: reads B, writes A
         .clk_i(clk_i), .rst_ni(rst_ni), .start_i(conv2_start), .done_o(conv2_done), .busy_o(),
         .src_addr_o(c2_src_addr), .src_rdata_i(act_b_rdata),
         .wgt_addr_o(c2_wgt_addr), .wgt_rdata_i(ldr_wgt_rdata),
@@ -164,13 +169,13 @@ module accelerator_top (
 
     pool_engine #(
         .IN_W(8), .OUT_W(4), .C(3)
-    ) u_pool2 (
+    ) u_pool2 (   // pool2: reads A, writes B
         .clk_i(clk_i), .rst_ni(rst_ni), .start_i(pool2_start), .done_o(pool2_done), .busy_o(),
         .src_addr_o(p2_src_addr), .src_rdata_i(act_a_rdata),
         .dst_addr_o(p2_dst_addr), .dst_wdata_o(p2_dst_wdata), .dst_we_o(p2_dst_we)
     );
 
-    fc_engine u_fc (
+    fc_engine u_fc (   // FC: reads B one byte at a time, writes the 10 logits
         .clk_i(clk_i), .rst_ni(rst_ni), .start_i(fc_start), .done_o(fc_done), .busy_o(),
         .src_addr_o(f_src_addr), .src_rdata_i(f_src_rdata),
         .wgt_addr_o(f_wgt_addr), .wgt_rdata_i(ldr_wgt_rdata[7:0]),
@@ -180,15 +185,15 @@ module accelerator_top (
     );
     
     // 4. INTERNAL MEMORIES
-    logic [31:0] res [RES_WORDS];
+    logic [31:0] res [RES_WORDS];   // result block: 10 logits, digit, MAGIC marker, zeros
 
-    act_mem #(.DEPTH(ACT_A_BYTES / ACT_WORD_BYTES), .WORD_BYTES(ACT_WORD_BYTES)) u_act_a (
+    act_mem #(.DEPTH(ACT_A_BYTES / ACT_WORD_BYTES), .WORD_BYTES(ACT_WORD_BYTES)) u_act_a (   // buffer A
         .clk_i(clk_i),
         .raddr_i(act_a_raddr), .rdata_o(act_a_rdata),
         .waddr_i(act_a_waddr), .wdata_i(act_a_wdata), .we_i(act_a_we), .wbe_i(act_a_wbe)
     );
 
-    act_mem #(.DEPTH(ACT_B_BYTES / ACT_WORD_BYTES), .WORD_BYTES(ACT_WORD_BYTES)) u_act_b (
+    act_mem #(.DEPTH(ACT_B_BYTES / ACT_WORD_BYTES), .WORD_BYTES(ACT_WORD_BYTES)) u_act_b (   // buffer B
         .clk_i(clk_i),
         .raddr_i(act_b_raddr), .rdata_o(act_b_rdata),
         .waddr_i(act_b_waddr), .wdata_i(act_b_wdata), .we_i(act_b_we), .wbe_i(act_b_wbe)
@@ -196,10 +201,11 @@ module accelerator_top (
 
     // 5. MEMORY PORTS
     // fc_engine reads one byte at a time: byte address a is word a / WB, lane a % WB
+    // FC wants one byte; the word holds 3. Byte address a is word a/3, lane a%3.
     assign f_src_rdata = act_b_rdata[(int'(f_src_addr) % WB) * 8 +: 8];
 
     always_ff @(posedge clk_i) begin
-        if (res_we) res[res_waddr] <= res_wdata;
+        if (res_we) res[res_waddr] <= res_wdata;   // one write port, shared by every stage that writes results
     end
 
     // 6. PORT MUXES
@@ -211,17 +217,17 @@ module accelerator_top (
         res_waddr = '0;    res_wdata = '0;    res_we = 1'b0;
 
         case (state)
-            S_CHECK: begin
+            S_CHECK: begin   // clear the MAGIC word so an old marker never looks valid
                 res_waddr = RES_ADDR_W'(RES_MAGIC);
                 res_wdata = '0;
                 res_we = 1'b1;
             end
-            S_CLEAR_RES: begin
+            S_CLEAR_RES: begin   // zero the 16 result words, one per cycle
                 res_waddr = res_count;
                 res_wdata = '0;
                 res_we = 1'b1;
             end
-            S_CONV1: begin
+            S_CONV1: begin   // image + weights in, conv1 output to A
                 xmem.img_addr = c1_src_addr + loc_q[10:0];
                 ldr_wgt_addr = c1_wgt_addr;
                 ldr_par_addr = c1_par_addr;
@@ -230,13 +236,13 @@ module accelerator_top (
                 act_a_we = c1_dst_we;
                 act_a_wbe = c1_dst_be;
             end
-            S_POOL1: begin
+            S_POOL1: begin   // A in, B out
                 act_a_raddr = p1_src_addr[ACT_A_AW-1:0];
                 act_b_waddr = p1_dst_addr[ACT_B_AW-1:0];
                 act_b_wdata = p1_dst_wdata;
                 act_b_we = p1_dst_we;
             end
-            S_CONV2: begin
+            S_CONV2: begin   // B in, conv2 output to A
                 act_b_raddr = c2_src_addr[ACT_B_AW-1:0];
                 ldr_wgt_addr = c2_wgt_addr;
                 ldr_par_addr = c2_par_addr;
@@ -245,13 +251,13 @@ module accelerator_top (
                 act_a_we = c2_dst_we;
                 act_a_wbe = c2_dst_be;
             end
-            S_POOL2: begin
+            S_POOL2: begin   // A in, B out
                 act_a_raddr = p2_src_addr[ACT_A_AW-1:0];
                 act_b_waddr = p2_dst_addr[ACT_B_AW-1:0];
                 act_b_wdata = p2_dst_wdata;
                 act_b_we = p2_dst_we;
             end
-            S_FC: begin
+            S_FC: begin   // B in, logits to the result block
                 act_b_raddr = ACT_B_AW'(int'(f_src_addr) / WB);
                 ldr_wgt_addr = f_wgt_addr;
                 ldr_par_addr = f_par_addr;
@@ -259,7 +265,7 @@ module accelerator_top (
                 res_wdata = f_res_wdata;
                 res_we = f_res_we;
             end
-            S_WRITE_RES: begin
+            S_WRITE_RES: begin   // two cycles: digit first, MAGIC last
                 res_we = 1'b1;
                 if (!wr_phase) begin
                     res_waddr = RES_ADDR_W'(RES_ARGMAX);
@@ -284,17 +290,17 @@ module accelerator_top (
             prev_state <= S_IDLE;
             wr_phase <= '0;
         end else begin
-            prev_state <= state;
+            prev_state <= state;   // last cycle's state, used by `entered`
             if (busy) num_cycles_q <= num_cycles_q + 1'b1;
             case (state)
-                S_IDLE: if(csr.activate) begin
+                S_IDLE: if(csr.activate) begin   // the CPU asked for a job: latch its request
                     loc_q <= csr.memory_location;
                     len_q <= csr.length;
                     res_count <= '0;
                     num_cycles_q <= '0;
                     state <= S_CHECK;
                 end
-                S_CHECK: if(job_ok) begin
+                S_CHECK: if(job_ok) begin   // good job: go on; bad length or offset: ERR_DONE
                     state <= S_CLEAR_RES;
                 end else begin
                     state <= S_ERR_DONE;
@@ -305,25 +311,25 @@ module accelerator_top (
                         state <= S_LOADW;
                     end
                 end
-                S_LOADW: if(ldr_ready[LAYER_CONV1]) state <= S_CONV1;
+                S_LOADW: if(ldr_ready[LAYER_CONV1]) state <= S_CONV1;   // wait for conv1's weights
                 S_CONV1: if(conv1_done) state <= S_POOL1;
-                S_POOL1: if(pool1_done) state <= ldr_ready[LAYER_CONV2] ? S_CONV2 : S_LDW2;
+                S_POOL1: if(pool1_done) state <= ldr_ready[LAYER_CONV2] ? S_CONV2 : S_LDW2;   // usually conv2's weights are already loaded
                 S_LDW2: if(ldr_ready[LAYER_CONV2]) state <= S_CONV2;
                 S_CONV2: if(conv2_done) state <= S_POOL2;
                 S_POOL2: if(pool2_done) state <= ldr_ready[LAYER_FC] ? S_FC : S_LDWF;
                 S_LDWF: if(ldr_ready[LAYER_FC]) state <= S_FC;
                 S_FC: if(fc_done) begin
-                    digit_q <= f_argmax;
+                    digit_q <= f_argmax;   // save the winning digit
                     state <= S_WRITE_RES;
                 end
                 S_WRITE_RES: begin
-                    wr_phase <= 1'b1;
+                    wr_phase <= 1'b1;   // first cycle writes the digit, second writes MAGIC
                     if (wr_phase) begin
                         state <= S_DONE;
                         wr_phase <= 1'b0;
                     end
                 end
-                S_ERR_DONE, S_DONE: if(!csr.activate) begin
+                S_ERR_DONE, S_DONE: if(!csr.activate) begin   // done stays high until the CPU lowers activate
                     state <= S_IDLE;
                 end
                 default: state <= S_IDLE;
@@ -364,8 +370,8 @@ module accelerator_top (
     end
 
     // 8. OUTPUTS
-    assign csr.done = (state == S_DONE) || (state == S_ERR_DONE);
-    assign csr.error = (state == S_ERR_DONE);
+    assign csr.done = (state == S_DONE) || (state == S_ERR_DONE);   // finished (good or bad)
+    assign csr.error = (state == S_ERR_DONE);   // only for a bad job
     assign dbg_busy_o = busy;
     assign dbg_cycles_o = num_cycles_q;
     
