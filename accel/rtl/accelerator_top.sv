@@ -34,7 +34,7 @@ module accelerator_top (
     // 2. JOB REGISTERS
     logic [31:0] loc_q, len_q;
     logic [31:0] num_cycles_q;
-    logic [31:0] cnt_ldr, cnt_conv1, cnt_pool1, cnt_conv2, cnt_pool2, cnt_fc, cnt_hs;
+    logic [31:0] cnt_ldr, cnt_conv1, cnt_pool1, cnt_conv2, cnt_pool2, cnt_fc, cnt_hs; // cycle counters for layers
     logic [RES_ADDR_W-1:0] res_count;
 
     wire job_ok = (len_q == IMG_PIXELS) && (loc_q <= (IMG_MEM_BYTES - IMG_PIXELS));
@@ -80,23 +80,23 @@ module accelerator_top (
     logic [9:0]  c1_wgt_addr;
     logic [4:0]  c1_par_addr;
     logic [WB*8-1:0] c1_dst_wdata;
-    logic [WB-1:0]   c1_dst_be;
-    logic        c1_dst_we;
+    logic [WB-1:0] c1_dst_be;
+    logic c1_dst_we;
 
     logic [10:0] p1_src_addr, p1_dst_addr;
     logic [WB*8-1:0] p1_dst_wdata;
-    logic        p1_dst_we;
+    logic p1_dst_we;
 
     logic [10:0] c2_src_addr, c2_dst_addr;
     logic [9:0]  c2_wgt_addr;
     logic [4:0]  c2_par_addr;
     logic [WB*8-1:0] c2_dst_wdata;
-    logic [WB-1:0]   c2_dst_be;
-    logic        c2_dst_we;
+    logic [WB-1:0] c2_dst_be;
+    logic c2_dst_we;
 
     logic [10:0] p2_src_addr, p2_dst_addr;
     logic [WB*8-1:0] p2_dst_wdata;
-    logic        p2_dst_we;
+    logic p2_dst_we;
 
     logic [10:0] f_src_addr;
     logic [7:0]  f_src_rdata;     // one byte of an ACT_B word (fc_engine is still byte-wide)
@@ -132,52 +132,52 @@ module accelerator_top (
         .ext_par_addr_o(xmem.par_addr), .ext_par_rdata_i(xmem.par_rdata)
     );
 
-conv_engine #(
-    .IN_W(28), .IN_C(1), .OUT_W(24), .OUT_C(3), .K(5),
-    .WGT_BASE(WGT_CONV1_BASE), .BIAS_WORD(PAR_CONV1_B), .SHIFT_WORD(PAR_SHIFT1)
-) u_conv1 (
-    .clk_i(clk_i), .rst_ni(rst_ni), .start_i(conv1_start), .done_o(conv1_done), .busy_o(),
-    .src_addr_o(c1_src_addr), .src_rdata_i({{(WB*8-8){1'b0}}, xmem.img_rdata}),   // IMG is one byte; zero-extend
-    .wgt_addr_o(c1_wgt_addr), .wgt_rdata_i(ldr_wgt_rdata),
-    .par_addr_o(c1_par_addr), .par_rdata_i(ldr_par_rdata),
-    .dst_addr_o(c1_dst_addr), .dst_wdata_o(c1_dst_wdata), .dst_we_o(c1_dst_we), .dst_be_o(c1_dst_be)
-);
+    conv_engine #(
+        .IN_W(28), .IN_C(1), .OUT_W(24), .OUT_C(3), .K(5),
+        .WGT_BASE(WGT_CONV1_BASE), .BIAS_WORD(PAR_CONV1_B), .SHIFT_WORD(PAR_SHIFT1)
+    ) u_conv1 (
+        .clk_i(clk_i), .rst_ni(rst_ni), .start_i(conv1_start), .done_o(conv1_done), .busy_o(),
+        .src_addr_o(c1_src_addr), .src_rdata_i({{(WB*8-8){1'b0}}, xmem.img_rdata}),   // IMG is one byte; zero-extend
+        .wgt_addr_o(c1_wgt_addr), .wgt_rdata_i(ldr_wgt_rdata),
+        .par_addr_o(c1_par_addr), .par_rdata_i(ldr_par_rdata),
+        .dst_addr_o(c1_dst_addr), .dst_wdata_o(c1_dst_wdata), .dst_we_o(c1_dst_we), .dst_be_o(c1_dst_be)
+    );
 
-pool_engine #(
-    .IN_W(24), .OUT_W(12), .C(3)
-) u_pool1 (
-    .clk_i(clk_i), .rst_ni(rst_ni), .start_i(pool1_start), .done_o(pool1_done), .busy_o(),
-    .src_addr_o(p1_src_addr), .src_rdata_i(act_a_rdata),
-    .dst_addr_o(p1_dst_addr), .dst_wdata_o(p1_dst_wdata), .dst_we_o(p1_dst_we)
-);
+    pool_engine #(
+        .IN_W(24), .OUT_W(12), .C(3)
+    ) u_pool1 (
+        .clk_i(clk_i), .rst_ni(rst_ni), .start_i(pool1_start), .done_o(pool1_done), .busy_o(),
+        .src_addr_o(p1_src_addr), .src_rdata_i(act_a_rdata),
+        .dst_addr_o(p1_dst_addr), .dst_wdata_o(p1_dst_wdata), .dst_we_o(p1_dst_we)
+    );
 
-conv_engine #(
-    .IN_W(12), .IN_C(3), .OUT_W(8), .OUT_C(3), .K(5),
-    .WGT_BASE(WGT_CONV2_BASE), .BIAS_WORD(PAR_CONV2_B), .SHIFT_WORD(PAR_SHIFT2)
-) u_conv2 (
-    .clk_i(clk_i), .rst_ni(rst_ni), .start_i(conv2_start), .done_o(conv2_done), .busy_o(),
-    .src_addr_o(c2_src_addr), .src_rdata_i(act_b_rdata),
-    .wgt_addr_o(c2_wgt_addr), .wgt_rdata_i(ldr_wgt_rdata),
-    .par_addr_o(c2_par_addr), .par_rdata_i(ldr_par_rdata),
-    .dst_addr_o(c2_dst_addr), .dst_wdata_o(c2_dst_wdata), .dst_we_o(c2_dst_we), .dst_be_o(c2_dst_be)
-);
+    conv_engine #(
+        .IN_W(12), .IN_C(3), .OUT_W(8), .OUT_C(3), .K(5),
+        .WGT_BASE(WGT_CONV2_BASE), .BIAS_WORD(PAR_CONV2_B), .SHIFT_WORD(PAR_SHIFT2)
+    ) u_conv2 (
+        .clk_i(clk_i), .rst_ni(rst_ni), .start_i(conv2_start), .done_o(conv2_done), .busy_o(),
+        .src_addr_o(c2_src_addr), .src_rdata_i(act_b_rdata),
+        .wgt_addr_o(c2_wgt_addr), .wgt_rdata_i(ldr_wgt_rdata),
+        .par_addr_o(c2_par_addr), .par_rdata_i(ldr_par_rdata),
+        .dst_addr_o(c2_dst_addr), .dst_wdata_o(c2_dst_wdata), .dst_we_o(c2_dst_we), .dst_be_o(c2_dst_be)
+    );
 
-pool_engine #(
-    .IN_W(8), .OUT_W(4), .C(3)
-) u_pool2 (
-    .clk_i(clk_i), .rst_ni(rst_ni), .start_i(pool2_start), .done_o(pool2_done), .busy_o(),
-    .src_addr_o(p2_src_addr), .src_rdata_i(act_a_rdata),
-    .dst_addr_o(p2_dst_addr), .dst_wdata_o(p2_dst_wdata), .dst_we_o(p2_dst_we)
-);
+    pool_engine #(
+        .IN_W(8), .OUT_W(4), .C(3)
+    ) u_pool2 (
+        .clk_i(clk_i), .rst_ni(rst_ni), .start_i(pool2_start), .done_o(pool2_done), .busy_o(),
+        .src_addr_o(p2_src_addr), .src_rdata_i(act_a_rdata),
+        .dst_addr_o(p2_dst_addr), .dst_wdata_o(p2_dst_wdata), .dst_we_o(p2_dst_we)
+    );
 
-fc_engine u_fc (
-    .clk_i(clk_i), .rst_ni(rst_ni), .start_i(fc_start), .done_o(fc_done), .busy_o(),
-    .src_addr_o(f_src_addr), .src_rdata_i(f_src_rdata),
-    .wgt_addr_o(f_wgt_addr), .wgt_rdata_i(ldr_wgt_rdata[7:0]),
-    .par_addr_o(f_par_addr), .par_rdata_i(ldr_par_rdata),
-    .res_addr_o(f_res_addr), .res_wdata_o(f_res_wdata), .res_we_o(f_res_we),
-    .argmax_o(f_argmax)
-);
+    fc_engine u_fc (
+        .clk_i(clk_i), .rst_ni(rst_ni), .start_i(fc_start), .done_o(fc_done), .busy_o(),
+        .src_addr_o(f_src_addr), .src_rdata_i(f_src_rdata),
+        .wgt_addr_o(f_wgt_addr), .wgt_rdata_i(ldr_wgt_rdata[7:0]),
+        .par_addr_o(f_par_addr), .par_rdata_i(ldr_par_rdata),
+        .res_addr_o(f_res_addr), .res_wdata_o(f_res_wdata), .res_we_o(f_res_we),
+        .argmax_o(f_argmax)
+    );
     
     // 4. INTERNAL MEMORIES
     logic [31:0] res [RES_WORDS];
